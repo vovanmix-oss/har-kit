@@ -1,0 +1,61 @@
+{
+  "name": "har-kit",
+  "version": "0.1.0",
+  "description": "Zero-dependency W3C HAR 1.2 strict validator, deterministic secret and OPSEC redactor, and Playwright/browser trace sanitizer for Node, Bun, Deno, and Web runtimes.",
+  "license": "MIT",
+  "author": "vovanmix",
+  "type": "module",
+  "main": "./dist/index.js",
+  "types": "./dist/index.d.ts",
+  "exports": {
+    ".": {
+      "types": "./dist/index.d.ts",
+      "default": "./dist/index.js"
+    }
+  },
+  "bin": {
+    "har-kit": "./dist/cli.js"
+  },
+  "files": [
+    "dist",
+    "action.yml",
+    "README.md",
+    "LICENSE"
+  ],
+  "engines": {
+    "node": ">=20.0.0"
+  },
+  "sideEffects": false,
+  "scripts": {
+    "build": "tsc -p tsconfig.build.json",
+    "prepare": "npm run build",
+    "typecheck": "tsc --noEmit",
+    "test": "vitest run",
+    "test:watch": "vitest"
+  },
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/vovanmix-oss/har-kit.git"
+  },
+  "homepage": "https://github.com/vovanmix-oss/har-kit#readme",
+  "bugs": {
+    "url": "https://github.com/vovanmix-oss/har-kit/issues"
+  },
+  "keywords": [
+    "har",
+    "har-1.2",
+    "har-validator",
+    "har-redactor",
+    "har-sanitize",
+    "playwright",
+    "secret-redaction",
+    "security",
+    "zero-dependency",
+    "typescript"
+  ],
+  "devDependencies": {
+    "@types/node": "^22.13.10",
+    "typescript": "^5.8.2",
+    "vitest": "^3.0.8"
+  }
+}

@@ -1,0 +1,47 @@
+name: 'HAR Kit (Validate & Redact HAR 1.2)'
+description: 'Zero-dependency HAR 1.2 validator and deterministic secret/OPSEC sanitizer for browser CI traces.'
+author: 'vovanmix-oss'
+branding:
+  icon: 'shield'
+  color: 'green'
+inputs:
+  command:
+    description: 'Command to execute: validate, audit, redact, or summary'
+    required: true
+    default: 'redact'
+  file:
+    description: 'Path to the .har file'
+    required: true
+  output:
+    description: 'Output path for redacted HAR (if omitted with redact, scrubs --in-place)'
+    required: false
+    default: ''
+  mode:
+    description: 'Redaction mode: pseudonym or static'
+    required: false
+    default: 'pseudonym'
+runs:
+  using: 'composite'
+  steps:
+    - name: Run har-kit
+      shell: bash
+      env:
+        HK_CMD: ${{ inputs.command }}
+        HK_FILE: ${{ inputs.file }}
+        HK_OUT: ${{ inputs.output }}
+        HK_MODE: ${{ inputs.mode }}
+      run: |
+        set -euo pipefail
+        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
+          npm --prefix "${{ github.action_path }}" run build --silent
+        fi
+        if [ "$HK_CMD" = "redact" ]; then
+          if [ -n "$HK_OUT" ]; then
+            node "${{ github.action_path }}/dist/cli.js" redact "$HK_FILE" -o "$HK_OUT" --mode "$HK_MODE"
+          else
+            node "${{ github.action_path }}/dist/cli.js" redact "$HK_FILE" --in-place --mode "$HK_MODE"
+          fi
+        else
+          node "${{ github.action_path }}/dist/cli.js" "$HK_CMD" "$HK_FILE"
+        fi
