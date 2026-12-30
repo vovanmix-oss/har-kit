@@ -1,13 +1,21 @@
+import { execFile } from 'node:child_process';
+import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { promisify } from 'node:util';
 import { describe, expect, it } from 'vitest';
 import {
   assertValidHar,
   HarValidationError,
+  redactHar,
   redactHarWithReport,
   scanHarLeaks,
   summarizeHar,
   validateHar,
   type Har,
 } from '../src/index.js';
+
+const execFileAsync = promisify(execFile);
 
 function makeFixtureHar(): Har {
   const secretJson = JSON.stringify({
@@ -23,8 +31,17 @@ function makeFixtureHar(): Har {
     log: {
       version: '1.2',
       creator: { name: 'Playwright', version: '1.52.0' },
+      pages: [
+        {
+          startedDateTime: '2026-12-30T10:15:30.000Z',
+          id: 'page_1',
+          title: 'Checkout',
+          pageTimings: { onContentLoad: null, onLoad: 120 },
+        },
+      ],
       entries: [
         {
+          pageref: 'page_1',
           startedDateTime: '2026-12-30T10:15:30.120Z',
           time: 142.5,
           serverIPAddress: '100.88.14.22',
@@ -34,7 +51,11 @@ function makeFixtureHar(): Har {
             httpVersion: 'HTTP/2.0',
             cookies: [{ name: 'sid', value: 'live-session-cookie-val', httpOnly: true, secure: true }],
             headers: [
-              { name: 'Authorization', value: 'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U' },
+              {
+                name: 'Authorization',
+                value:
+                  'Bearer eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.dozjgNryP4J3jVmNHl0w5N_XgL0n3I9PlFUP0THsR8U',
+              },
               { name: 'Cookie', value: 'sid=live-session-cookie-val; theme=dark' },
               { name: 'X-Custom-Debug', value: 'ghp_1234567890abcdefghijklmnopqrstuvwx' },
             ],
@@ -46,7 +67,7 @@ function makeFixtureHar(): Har {
               mimeType: 'application/x-www-form-urlencoded',
               text: 'client_secret=my_oauth_client_secret&grant_type=client_credentials',
             },
-            headersSize: 210,
+            headersSize: -1,
             bodySize: 67,
           },
           response: {
@@ -65,11 +86,11 @@ function makeFixtureHar(): Har {
               encoding: 'base64',
             },
             redirectURL: '',
-            headersSize: 120,
+            headersSize: -1,
             bodySize: Buffer.byteLength(secretJson),
           },
           cache: {},
-          timings: { send: 1.2, wait: 138.0, receive: 3.3 },
+          timings: { blocked: null, dns: null, send: 1.2, wait: 138.0, receive: 3.3 },
         },
       ],
     },
@@ -77,25 +98,32 @@ function makeFixtureHar(): Har {
 }
 
 describe('har-kit — HAR 1.2 strict validation', () => {
-  it('validates compliant HAR 1.2 archives and rejects structural violations with JSON Pointers', () => {
+  it('validates compliant HAR 1.2 archives (including Firefox null timings) and rejects version, pageref, and content.size violations', () => {
     const valid = makeFixtureHar();
     expect(validateHar(valid).valid).toBe(true);
     expect(() => assertValidHar(valid)).not.toThrow();
 
     const invalid = structuredClone(valid);
+    invalid.log.version = '9.9';
+    invalid.log.entries[0]!.pageref = 'nonexistent_page';
     invalid.log.entries[0]!.startedDateTime = 'not-a-date';
     invalid.log.entries[0]!.timings.wait = -5;
+    invalid.log.entries[0]!.response.content.size = -999;
 
     const res = validateHar(invalid);
     expect(res.valid).toBe(false);
-    expect(res.errors.map((e) => e.instancePath)).toContain('/log/entries/0/startedDateTime');
-    expect(res.errors.map((e) => e.instancePath)).toContain('/log/entries/0/timings/wait');
+    const paths = res.errors.map((e) => e.instancePath);
+    expect(paths).toContain('/log/version');
+    expect(paths).toContain('/log/entries/0/pageref');
+    expect(paths).toContain('/log/entries/0/startedDateTime');
+    expect(paths).toContain('/log/entries/0/timings/wait');
+    expect(paths).toContain('/log/entries/0/response/content/size');
     expect(() => assertValidHar(invalid)).toThrow(HarValidationError);
   });
 });
 
-describe('har-kit — deterministic secret, base64 body, cookie, and OPSEC redaction', () => {
-  it('redacts headers, cookies, URLs, form bodies, base64 JSON payloads, Tailscale IPs, and /Users/<name> while keeping HAR 100% valid', () => {
+describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and OPSEC redaction', () => {
+  it('redacts standard HAR fields while keeping HAR 100% valid', () => {
     const fixture = makeFixtureHar();
     const preLeaks = scanHarLeaks(fixture);
     expect(preLeaks.length).toBeGreaterThanOrEqual(8);
@@ -112,27 +140,304 @@ describe('har-kit — deterministic secret, base64 body, cookie, and OPSEC redac
     expect(serialized).not.toContain('raw-refresh-cookie');
     expect(serialized).not.toContain('100.88.14.22');
 
-    // Verify base64 response body was decoded, scrubbed, and re-encoded cleanly
     const decodedResp = Buffer.from(scrubbed.log.entries[0]!.response.content.text!, 'base64').toString('utf8');
     expect(decodedResp).not.toContain('secret-oauth-access-token-value');
     expect(decodedResp).not.toContain('sk-ant-api03');
     expect(decodedResp).not.toContain('/Users/jdoe/');
     expect(decodedResp).toContain('/Users/redacted-user/projects/secret-app/trace.json');
 
-    // Verify cookie attributes (HttpOnly, Secure, SameSite) were preserved
     const setCookie = scrubbed.log.entries[0]!.response.headers.find((h) => h.name === 'Set-Cookie')!;
     expect(setCookie.value).toContain('HttpOnly');
     expect(setCookie.value).toContain('Secure');
     expect(setCookie.value).toContain('SameSite=Strict');
 
-    // Re-auditing the redacted HAR produces 0 remaining leaks
     expect(scanHarLeaks(scrubbed)).toHaveLength(0);
   });
 
-  it('produces accurate host and status summaries', () => {
+  it('closes all 10 redaction bypasses (camelCase keys, [REDACTED spoofing, nested JSON, URL-encoded/base64url, multipart, WebSocket, multi-line Set-Cookie, URL username, and salted private IPs)', () => {
+    const adversarialJson = {
+      accessToken: 'camel-oauth-access-secret',
+      clientSecret: 'camel-oauth-client-secret',
+      refreshToken: 'camel-oauth-refresh-secret',
+      idToken: 'camel-oauth-id-secret',
+      authToken: 'camel-oauth-auth-secret',
+      nestedJsonString: JSON.stringify({
+        api_key: 'nested-stringified-api-key',
+        homeDirNoTrailingSlash: '/Users/charlie',
+      }),
+      notAnIp: '10.999.999.999',
+      privateIpv6: 'fd12:3456:789a::1',
+      internalHost: 'mac-studio.local',
+    };
+    const base64UrlUnpadded = Buffer.from(JSON.stringify(adversarialJson), 'utf8')
+      .toString('base64')
+      .replace(/\+/g, '-')
+      .replace(/\//g, '_')
+      .replace(/=+$/, '');
+
+    const multipartBody = [
+      '--boundary123',
+      'Content-Disposition: form-data; name="clientSecret"',
+      '',
+      'multipart-client-secret-val',
+      '--boundary123',
+      'Content-Disposition: form-data; name="note"',
+      '',
+      'safe-note-text',
+      '--boundary123--',
+    ].join('\r\n');
+
+    const har: Har = {
+      log: {
+        version: '1.2',
+        creator: { name: 'AdversarialSuite', version: '1.0' },
+        entries: [
+          {
+            startedDateTime: '2026-12-30T11:00:00.000Z',
+            time: 10,
+            serverIPAddress: '192.168.1.50',
+            request: {
+              method: 'POST',
+              url: 'https://mytokenuser:mypassword@api.example.com/cb?redirect=https%3A%2F%2Fapp.example.com%2Fauth%3Fapi_key%3Dnested_url_secret_999&enc=Bearer%20eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiI5OSJ9.signature1234567890',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [
+                { name: 'Authorization', value: 'Bearer real_secret_with_[REDACTED_FAKE]_inside' },
+                { name: 'Private-Token', value: 'glpat-abcdefghijklmnopqrstuvwxyz1234' },
+                { name: 'X-Session-Id', value: 'raw-session-header-value-9876' },
+              ],
+              queryString: [],
+              postData: {
+                mimeType: 'multipart/form-data; boundary=boundary123',
+                text: multipartBody,
+              },
+              headersSize: -1,
+              bodySize: multipartBody.length,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [
+                {
+                  name: 'Set-Cookie',
+                  value: 'c1=first-cookie-secret; Path=/; HttpOnly\nc2=second-line-cookie-secret; Path=/; Secure',
+                },
+              ],
+              content: {
+                size: base64UrlUnpadded.length,
+                mimeType: 'application/json',
+                text: base64UrlUnpadded,
+                encoding: 'base64',
+              },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: base64UrlUnpadded.length,
+            },
+            cache: {},
+            timings: { send: 1, wait: 8, receive: 1 },
+            _webSocketMessages: [
+              {
+                type: 'send',
+                time: 1,
+                opcode: 1,
+                data: JSON.stringify({ accessToken: 'ws-live-access-token' }),
+              },
+            ],
+          },
+        ],
+      },
+    };
+
+    const scrubbedS1 = redactHar(har, { salt: 'salt-one' });
+    const scrubbedS2 = redactHar(har, { salt: 'salt-two' });
+    expect(scrubbedS1.log.entries[0]!.serverIPAddress).not.toBe('192.168.1.50');
+    expect(scrubbedS1.log.entries[0]!.serverIPAddress).not.toBe(scrubbedS2.log.entries[0]!.serverIPAddress);
+
+    const rawDump = JSON.stringify(scrubbedS1);
+    const respB64 = scrubbedS1.log.entries[0]!.response.content.text!;
+    const stdB64 = respB64.replace(/-/g, '+').replace(/_/g, '/');
+    const decodedBody = Buffer.from(stdB64, 'base64').toString('utf8');
+
+    const forbidden = [
+      'camel-oauth-access-secret',
+      'camel-oauth-client-secret',
+      'camel-oauth-refresh-secret',
+      'camel-oauth-id-secret',
+      'camel-oauth-auth-secret',
+      'nested-stringified-api-key',
+      '/Users/charlie',
+      'fd12:3456:789a::1',
+      'mac-studio.local',
+      'multipart-client-secret-val',
+      'mytokenuser',
+      'mypassword',
+      'nested_url_secret_999',
+      'signature1234567890',
+      'real_secret_with_[REDACTED_FAKE]_inside',
+      'glpat-abcdefghijklmnopqrstuvwxyz1234',
+      'raw-session-header-value-9876',
+      'first-cookie-secret',
+      'second-line-cookie-secret',
+      'ws-live-access-token',
+    ];
+    for (const secret of forbidden) {
+      expect(rawDump).not.toContain(secret);
+      expect(decodedBody).not.toContain(secret);
+    }
+    // Invalid IPv4 octet 10.999.999.999 must NOT be falsely rewritten as an IP
+    expect(decodedBody).toContain('10.999.999.999');
+  });
+
+
+  it('preserves valid URL syntax on private hosts with query secrets, scrubs OAuth #fragments, NDJSON lines, double-encoded text tokens, unquoted multipart names, and consistent base64 content.size', () => {
+    const rawB64Json = Buffer.from(JSON.stringify({ accessToken: 'heuristic_b64_secret_val' }), 'utf8').toString('base64');
+    const har: Har = {
+      log: {
+        version: '1.2',
+        creator: { name: 'EdgeSuite', version: '1.0' },
+        entries: [
+          {
+            startedDateTime: '2026-12-30T12:00:00.000Z',
+            time: 5,
+            request: {
+              method: 'POST',
+              url: 'https://mac-studio.local:8080/v1/auth?api_key=super_secret_123&ok=1#access_token=frag_oauth_secret&id_token=frag_id_secret',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [],
+              postData: {
+                mimeType: 'multipart/form-data; boundary=ubound',
+                text: [
+                  '--ubound',
+                  'Content-Disposition: form-data; name=clientSecret',
+                  '',
+                  'unquoted_multipart_secret_value',
+                  '--ubound--',
+                ].join('\r\n'),
+              },
+              headersSize: -1,
+              bodySize: 100,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: {
+                size: 100,
+                mimeType: 'application/x-ndjson',
+                text: '{"accessToken":"ndjson_secret_1"}\n{"clientSecret":"ndjson_secret_2","note":"prefix Bearer%2520abcdefghijklmnopqrstuvwxyz123456"}',
+              },
+              redirectURL: 'https://internal.ts.net/done?code=redir_code_999#access_token=redir_frag_secret',
+              headersSize: -1,
+              bodySize: 100,
+            },
+            cache: {},
+            timings: { send: 1, wait: 3, receive: 1 },
+          },
+          {
+            startedDateTime: '2026-12-30T12:00:01.000Z',
+            time: 4,
+            request: {
+              method: 'GET',
+              url: 'https://192.168.1.10:9000/items?token=ip_query_secret',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: {
+                size: rawB64Json.length,
+                mimeType: 'text/plain',
+                text: rawB64Json,
+              },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: rawB64Json.length,
+            },
+            cache: {},
+            timings: { send: 1, wait: 2, receive: 1 },
+          },
+        ],
+      },
+    };
+
+    const scrubbed = redactHar(har, { salt: 'edge-salt' });
+    // Every scrubbed URL and redirectURL must parse cleanly with new URL() (zero https%3A%2F%2F corruption!)
+    expect(() => new URL(scrubbed.log.entries[0]!.request.url)).not.toThrow();
+    expect(() => new URL(scrubbed.log.entries[0]!.response.redirectURL)).not.toThrow();
+    expect(() => new URL(scrubbed.log.entries[1]!.request.url)).not.toThrow();
+    expect(scanHarLeaks(scrubbed, { salt: 'edge-salt' })).toHaveLength(0);
+
+    const dump = JSON.stringify(scrubbed);
+    for (const secret of [
+      'mac-studio.local',
+      'internal.ts.net',
+      '192.168.1.10',
+      'super_secret_123',
+      'frag_oauth_secret',
+      'frag_id_secret',
+      'redir_code_999',
+      'redir_frag_secret',
+      'unquoted_multipart_secret_value',
+      'ndjson_secret_1',
+      'ndjson_secret_2',
+      'abcdefghijklmnopqrstuvwxyz123456',
+      'ip_query_secret',
+    ]) {
+      expect(dump).not.toContain(secret);
+    }
+
+    // Decoded UTF-8 byte size parity on heuristic base64 body
+    const entry2Content = scrubbed.log.entries[1]!.response.content;
+    const decodedEntry2 = Buffer.from(entry2Content.text!, 'base64').toString('utf8');
+    expect(decodedEntry2).not.toContain('heuristic_b64_secret_val');
+    expect(entry2Content.size).toBe(Buffer.byteLength(decodedEntry2, 'utf8'));
+  });
+
+  it('produces accurate summaries and executes CLI via a node_modules/.bin symlink', async () => {
     const summary = summarizeHar(makeFixtureHar());
     expect(summary.totalEntries).toBe(1);
     expect(summary.hosts).toEqual(['api.example.com']);
     expect(summary.statusBuckets['2xx']).toBe(1);
+
+    const dir = await mkdtemp(join(tmpdir(), 'har-kit-cli-'));
+    try {
+      const harPath = join(dir, 'trace.har');
+      await writeFile(harPath, JSON.stringify(makeFixtureHar()), 'utf8');
+      const symlinkBin = join(dir, 'har-kit-bin');
+      await symlink(resolve('dist/cli.js'), symlinkBin);
+
+      const { stdout: valOut } = await execFileAsync(process.execPath, [symlinkBin, 'validate', harPath]);
+      expect(valOut).toContain('Valid HAR 1.2');
+
+      // Audit exits 1 when unredacted leaks exist
+      let auditExit = 0;
+      try {
+        await execFileAsync(process.execPath, [symlinkBin, 'audit', harPath]);
+      } catch (e) {
+        auditExit = (e as { code?: number }).code ?? 1;
+      }
+      expect(auditExit).toBe(1);
+
+      const cleanPath = join(dir, 'clean.har');
+      await execFileAsync(process.execPath, [symlinkBin, 'redact', '-o', cleanPath, harPath]);
+      const { stdout: cleanAudit } = await execFileAsync(process.execPath, [symlinkBin, 'audit', cleanPath]);
+      expect(cleanAudit).toContain('0 secrets or OPSEC leaks detected');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
   });
 });

@@ -1,6 +1,8 @@
 #!/usr/bin/env node
+import { realpathSync } from 'node:fs';
 import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname } from 'node:path';
+import { dirname, resolve } from 'node:path';
+import { fileURLToPath, pathToFileURL } from 'node:url';
 import { summarizeHar } from './analyze.js';
 import { redactHarWithReport, scanHarLeaks } from './redact.js';
 import type { Har } from './types.js';
@@ -23,7 +25,12 @@ export async function runCli(argv: string[]): Promise<number> {
 
   const cmd = argv[0];
   const args = argv.slice(1);
-  const target = args.find((a) => !a.startsWith('-'));
+  const positional = args.filter((a, idx) => {
+    if (a.startsWith('-')) return false;
+    const prev = idx > 0 ? args[idx - 1] : '';
+    return prev !== '-o' && prev !== '--output' && prev !== '--mode';
+  });
+  const target = positional[0];
 
   try {
     if (!target) throw new Error(`${cmd} requires an input .har file path`);
@@ -71,9 +78,12 @@ export async function runCli(argv: string[]): Promise<number> {
       const outIdx = args.findIndex((a) => a === '-o' || a === '--output');
       const outPath = outIdx !== -1 ? args[outIdx + 1] : args.includes('--in-place') ? target : undefined;
       const modeIdx = args.findIndex((a) => a === '--mode');
-      const mode = (modeIdx !== -1 ? args[modeIdx + 1] : 'pseudonym') as 'pseudonym' | 'static';
+      const rawMode = modeIdx !== -1 ? args[modeIdx + 1] : 'pseudonym';
+      if (rawMode !== 'pseudonym' && rawMode !== 'static') {
+        throw new Error(`Invalid --mode "${String(rawMode)}"; expected pseudonym or static`);
+      }
 
-      const { har: clean, findings } = redactHarWithReport(har, { mode, scrubEmails });
+      const { har: clean, findings } = redactHarWithReport(har, { mode: rawMode, scrubEmails });
       const serialized = JSON.stringify(clean, null, 2) + '\n';
       if (outPath) {
         await mkdir(dirname(outPath), { recursive: true });
@@ -98,7 +108,16 @@ export async function runCli(argv: string[]): Promise<number> {
   }
 }
 
-if (import.meta.url === `file://${process.argv[1]}`) {
+function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {
+  if (!argv1) return false;
+  try {
+    return realpathSync(fileURLToPath(metaUrl)) === realpathSync(resolve(argv1));
+  } catch {
+    return metaUrl === pathToFileURL(resolve(argv1)).href;
+  }
+}
+
+if (isDirectCliExecution(import.meta.url, process.argv[1])) {
   runCli(process.argv.slice(2)).then((code) => {
     process.exitCode = code;
   });

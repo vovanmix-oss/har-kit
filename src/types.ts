@@ -84,14 +84,21 @@ export interface HarCache {
 }
 
 export interface HarTimings {
-  blocked?: number;
-  dns?: number;
-  connect?: number;
+  blocked?: number | null;
+  dns?: number | null;
+  connect?: number | null;
   send: number;
   wait: number;
   receive: number;
-  ssl?: number;
+  ssl?: number | null;
   comment?: string;
+}
+
+export interface HarWebSocketMessage {
+  type: string;
+  time: number;
+  opcode: number;
+  data: string;
 }
 
 export interface HarEntry {
@@ -105,11 +112,12 @@ export interface HarEntry {
   serverIPAddress?: string;
   connection?: string;
   comment?: string;
+  _webSocketMessages?: HarWebSocketMessage[];
 }
 
 export interface HarPageTimings {
-  onContentLoad?: number;
-  onLoad?: number;
+  onContentLoad?: number | null;
+  onLoad?: number | null;
   comment?: string;
 }
 
@@ -177,14 +185,14 @@ export interface HarLeakFinding {
 export interface RedactHarOptions {
   /**
    * Deterministic correlation mode:
-   * - 'pseudonym' (default): replaces secrets with `[REDACTED:<kind>:<8-hex-hash>]`
+   * - 'pseudonym' (default): replaces secrets with `[REDACTED:<kind>:<12-hex-hash>]`
    *   so multi-request auth flows remain debuggable without exposing raw values.
    * - 'static': replaces secrets with `[REDACTED]`.
    */
   mode?: 'pseudonym' | 'static';
-  /** Optional salt mixed into pseudonym hashes. */
+  /** Optional salt mixed into pseudonym hashes (including private IP pseudonyms). */
   salt?: string;
-  /** Redact private RFC1918/Tailscale IPs and /Users/<name> or /home/<name> paths. Default: true. */
+  /** Redact private RFC1918/Tailscale/ULA IPs, .local/.ts.net hosts, and /Users/<name> or /home/<name> paths. Default: true. */
   scrubOpsec?: boolean;
   /** Redact email addresses inside headers, URLs, and JSON/text payloads. Default: false. */
   scrubEmails?: boolean;
