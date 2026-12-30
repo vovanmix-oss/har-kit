@@ -10,6 +10,8 @@ import type {
 const ISO_8601_RE =
   /^\d{4}-\d{2}-\d{2}T\d{2}:\d{2}:\d{2}(?:\.\d+)?(?:Z|[+-]\d{2}:?\d{2})$/;
 
+const SUPPORTED_HAR_VERSIONS = new Set(['1.1', '1.2']);
+
 export class HarValidationError extends Error {
   readonly errors: HarValidationIssue[];
 
@@ -26,7 +28,7 @@ export class HarValidationError extends Error {
 }
 
 /**
- * Drop-in zero-dependency validator for full HAR 1.2 archives (`{ log: ... }`).
+ * Drop-in zero-dependency validator for full HAR 1.1/1.2 archives (`{ log: ... }`).
  */
 export function validateHar(input: unknown): HarValidationResult {
   const errors: HarValidationIssue[] = [];
@@ -42,14 +44,22 @@ export function validateHar(input: unknown): HarValidationResult {
     return { valid: false, errors };
   }
 
-  reqString(log, 'version', '/log', errors, true);
+  const ver = reqString(log, 'version', '/log', errors, true);
+  if (ver !== undefined && !SUPPORTED_HAR_VERSIONS.has(ver)) {
+    errors.push({
+      instancePath: '/log/version',
+      keyword: 'enum',
+      message: `Unsupported HAR version "${ver}"; expected "1.2" or "1.1"`,
+    });
+  }
   validateCreator(log['creator'], '/log/creator', errors, true);
   if (log['browser'] !== undefined) {
     validateCreator(log['browser'], '/log/browser', errors, false);
   }
 
+  const hasPages = log['pages'] !== undefined;
   const pageIds = new Set<string>();
-  if (log['pages'] !== undefined) {
+  if (hasPages) {
     if (!Array.isArray(log['pages'])) {
       errors.push({ instancePath: '/log/pages', keyword: 'type', message: 'pages must be an array' });
     } else {
@@ -70,8 +80,8 @@ export function validateHar(input: unknown): HarValidationResult {
             message: 'pageTimings must be an object',
           });
         } else {
-          optMinNumber(page['pageTimings'], 'onContentLoad', -1, `${pPath}/pageTimings`, errors);
-          optMinNumber(page['pageTimings'], 'onLoad', -1, `${pPath}/pageTimings`, errors);
+          optNullableMinNumber(page['pageTimings'], 'onContentLoad', -1, `${pPath}/pageTimings`, errors);
+          optNullableMinNumber(page['pageTimings'], 'onLoad', -1, `${pPath}/pageTimings`, errors);
         }
       });
     }
@@ -81,7 +91,23 @@ export function validateHar(input: unknown): HarValidationResult {
     errors.push({ instancePath: '/log/entries', keyword: 'required', message: 'entries must be an array' });
   } else {
     log['entries'].forEach((entry, idx) => {
-      validateEntryInternal(entry, `/log/entries/${idx}`, errors);
+      const entryPath = `/log/entries/${idx}`;
+      validateEntryInternal(entry, entryPath, errors);
+      if (isObj(entry) && entry['pageref'] !== undefined) {
+        if (typeof entry['pageref'] !== 'string' || entry['pageref'].trim().length === 0) {
+          errors.push({
+            instancePath: `${entryPath}/pageref`,
+            keyword: 'type',
+            message: 'pageref must be a non-empty string when present',
+          });
+        } else if (hasPages && Array.isArray(log['pages']) && !pageIds.has(entry['pageref'])) {
+          errors.push({
+            instancePath: `${entryPath}/pageref`,
+            keyword: 'reference',
+            message: `pageref "${entry['pageref']}" does not match any id in log.pages`,
+          });
+        }
+      }
     });
   }
 
@@ -160,13 +186,13 @@ function validateEntryInternal(val: unknown, path: string, errors: HarValidation
     errors.push({ instancePath: `${path}/timings`, keyword: 'required', message: 'timings must be an object' });
   } else {
     const t = val['timings'];
-    optMinNumber(t, 'blocked', -1, `${path}/timings`, errors);
-    optMinNumber(t, 'dns', -1, `${path}/timings`, errors);
-    optMinNumber(t, 'connect', -1, `${path}/timings`, errors);
+    optNullableMinNumber(t, 'blocked', -1, `${path}/timings`, errors);
+    optNullableMinNumber(t, 'dns', -1, `${path}/timings`, errors);
+    optNullableMinNumber(t, 'connect', -1, `${path}/timings`, errors);
     reqMinNumber(t, 'send', -1, `${path}/timings`, errors);
     reqMinNumber(t, 'wait', -1, `${path}/timings`, errors);
     reqMinNumber(t, 'receive', -1, `${path}/timings`, errors);
-    optMinNumber(t, 'ssl', -1, `${path}/timings`, errors);
+    optNullableMinNumber(t, 'ssl', -1, `${path}/timings`, errors);
   }
 }
 
@@ -207,8 +233,8 @@ function validateRequestInternal(val: unknown, path: string, errors: HarValidati
     }
   }
 
-  reqNumber(val, 'headersSize', path, errors);
-  reqNumber(val, 'bodySize', path, errors);
+  reqMinNumber(val, 'headersSize', -1, path, errors);
+  reqMinNumber(val, 'bodySize', -1, path, errors);
 }
 
 function validateResponseInternal(val: unknown, path: string, errors: HarValidationIssue[]): void {
@@ -224,14 +250,14 @@ function validateResponseInternal(val: unknown, path: string, errors: HarValidat
   validateCookies(val['cookies'], `${path}/cookies`, errors);
   validateNameValues(val['headers'], `${path}/headers`, errors);
   reqString(val, 'redirectURL', path, errors, false);
-  reqNumber(val, 'headersSize', path, errors);
-  reqNumber(val, 'bodySize', path, errors);
+  reqMinNumber(val, 'headersSize', -1, path, errors);
+  reqMinNumber(val, 'bodySize', -1, path, errors);
 
   const cPath = `${path}/content`;
   if (!isObj(val['content'])) {
     errors.push({ instancePath: cPath, keyword: 'required', message: 'content must be an object' });
   } else {
-    reqNumber(val['content'], 'size', cPath, errors);
+    reqMinNumber(val['content'], 'size', -1, cPath, errors);
     reqString(val['content'], 'mimeType', cPath, errors, false);
     if (val['content']['text'] !== undefined && typeof val['content']['text'] !== 'string') {
       errors.push({ instancePath: `${cPath}/text`, keyword: 'type', message: 'content.text must be a string' });
@@ -279,7 +305,7 @@ function validateCacheState(val: unknown, path: string, errors: HarValidationIss
   }
   validateIsoDate(val['lastAccess'], `${path}/lastAccess`, errors);
   reqString(val, 'eTag', path, errors, false);
-  reqNumber(val, 'hitCount', path, errors);
+  reqMinNumber(val, 'hitCount', 0, path, errors);
 }
 
 function validateIsoDate(val: unknown, path: string, errors: HarValidationIssue[]): void {
@@ -315,13 +341,6 @@ function reqString(
   return val;
 }
 
-function reqNumber(obj: Record<string, unknown>, key: string, basePath: string, errors: HarValidationIssue[]): void {
-  const val = obj[key];
-  if (typeof val !== 'number' || !Number.isFinite(val)) {
-    errors.push({ instancePath: `${basePath}/${key}`, keyword: 'type', message: `"${key}" must be a finite number` });
-  }
-}
-
 function reqMinNumber(
   obj: Record<string, unknown>,
   key: string,
@@ -339,7 +358,7 @@ function reqMinNumber(
   }
 }
 
-function optMinNumber(
+function optNullableMinNumber(
   obj: Record<string, unknown>,
   key: string,
   min: number,
@@ -347,7 +366,7 @@ function optMinNumber(
   errors: HarValidationIssue[],
 ): void {
   const val = obj[key];
-  if (val === undefined) return;
+  if (val === undefined || val === null) return;
   if (typeof val !== 'number' || !Number.isFinite(val) || val < min) {
     errors.push({
       instancePath: `${basePath}/${key}`,
