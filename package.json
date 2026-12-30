@@ -1,6 +1,6 @@
 {
   "name": "har-kit",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "description": "Zero-dependency W3C HAR 1.2 strict validator, deterministic secret and OPSEC redactor, and Playwright/browser trace sanitizer for Node, Bun, Deno, and Web runtimes.",
   "license": "MIT",
   "author": "vovanmix",
@@ -20,7 +20,8 @@
     "dist",
     "action.yml",
     "README.md",
-    "LICENSE"
+    "LICENSE",
+    "action"
   ],
   "engines": {
     "node": ">=20.0.0"

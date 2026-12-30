@@ -12,7 +12,7 @@ Built as a modern, pure-ESM, zero-dependency replacement for the deprecated `har
   - Synchronizes sensitive query parameter scrubbing across both `request.url` and `request.queryString[]`.
   - Decodes, scrubs, and re-encodes `base64`-encoded JSON/text response bodies while updating byte lengths so the sanitized output remains a 100% valid HAR 1.2 file.
   - Detects inline JWTs, Anthropic (`sk-ant-`), OpenAI (`sk-proj-`), GitHub (`ghp_`, `github_pat_`), AWS (`AKIA`/`ASIA`), Stripe, Slack, and PEM private keys.
-- **Deterministic Pseudonymization:** Replaces secrets with `[REDACTED:<kind>:<8-hex-fnv1a>]` by default so multi-request token correlation remains debuggable across traces without exposing raw credentials.
+- **Deterministic Pseudonymization:** Replaces secrets with `[REDACTED:<kind>:<12-hex-fnv1a>]` by default so multi-request token correlation remains debuggable across traces without exposing raw credentials.
 - **OPSEC Hygiene:** Scrubs personal OS home directory usernames (`/Users/<name>`, `/home/<name>`) and private RFC1918 / Tailscale CGNAT (`100.64.0.0/10`) IPv4 addresses.
 
 ## Installation

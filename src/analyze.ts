@@ -1,3 +1,4 @@
+import { redactHar } from './redact.js';
 import type { Har } from './types.js';
 
 export interface HarSummary {
@@ -11,14 +12,15 @@ export interface HarSummary {
 }
 
 /**
- * Produces a deterministic structural summary of a HAR 1.2 archive for CI logs and PR reports.
+ * Produces a deterministic, secret-scrubbed structural summary of a HAR 1.2 archive for CI logs and PR reports.
  */
 export function summarizeHar(har: Har, topSlowCount = 5): HarSummary {
+  const safeHar = redactHar(har, { mode: 'static' });
   const hostsSet = new Set<string>();
   const buckets: HarSummary['statusBuckets'] = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, other: 0 };
   let totalBytes = 0;
 
-  const ranked = har.log.entries.map((entry, index) => {
+  const ranked = safeHar.log.entries.map((entry, index) => {
     try {
       hostsSet.add(new URL(entry.request.url).host);
     } catch {
@@ -49,9 +51,9 @@ export function summarizeHar(har: Har, topSlowCount = 5): HarSummary {
   ranked.sort((a, b) => b.timeMs - a.timeMs);
 
   return {
-    version: har.log.version,
-    creator: `${har.log.creator.name}/${har.log.creator.version}`,
-    totalEntries: har.log.entries.length,
+    version: safeHar.log.version,
+    creator: `${safeHar.log.creator.name}/${safeHar.log.creator.version}`,
+    totalEntries: safeHar.log.entries.length,
     hosts: Array.from(hostsSet).sort(),
     statusBuckets: buckets,
     totalTransferBytes: totalBytes,
