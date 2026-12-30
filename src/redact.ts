@@ -71,10 +71,6 @@ function isAlreadyRedacted(val: string): boolean {
   return REDACTED_SENTINEL_RE.test(val.trim());
 }
 
-/**
- * Normalizes camelCase, PascalCase, kebab-case, and dot-separated parameter/JSON keys
- * to snake_case so `accessToken`, `clientSecret`, `APIKey`, and `x-api-key` match uniformly.
- */
 export function normalizeParamKey(key: string): string {
   return key
     .replace(/([A-Z]+)([A-Z][a-z])/g, '$1_$2')
@@ -146,14 +142,16 @@ const INLINE_DETECTORS: InlineDetector[] = [
 
 const HOME_PATH_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
 const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
-const PRIVATE_IPV4_RE = new RegExp(
-  `\\b(?:10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})\\b`,
-  'g',
-);
+const PRIVATE_IPV4_BODY = `(?:10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
+const PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, 'g');
+const PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
 const PRIVATE_IPV6_ULA_RE = /\bf[cd][0-9a-f]{2}:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}\b/gi;
-const PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?)\.(ts\.net|local)\b/gi;
+const PRIVATE_IPV6_ULA_EXACT_RE = /^f[cd][0-9a-f]{2}:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}$/i;
+const PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local)\b/gi;
+const PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local)$/i;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
 const EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
+const PERCENT_SPAN_RE = /[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
 
 const FNV_OFFSET_64 = 0xcbf29ce484222325n;
 const FNV_PRIME_64 = 0x100000001b3n;
@@ -174,19 +172,10 @@ export interface RedactHarResult {
   findings: HarLeakFinding[];
 }
 
-/**
- * Audits an unredacted HAR 1.2 archive for secrets, tokens, cookies, and OPSEC leaks
- * without mutating the input object.
- */
 export function scanHarLeaks(har: Har, options?: RedactHarOptions): HarLeakFinding[] {
   return redactHarWithReport(har, options).findings;
 }
 
-/**
- * Returns a deep-cloned, deterministically sanitized HAR 1.2 archive that remains
- * 100% structurally valid (preserving cookie names/flags, URL + queryString parity,
- * and base64/base64url-encoded body framing).
- */
 export function redactHar(har: Har, options?: RedactHarOptions): Har {
   return redactHarWithReport(har, options).har;
 }
@@ -232,6 +221,12 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     return `fdff::${digest.slice(0, 4)}:${digest.slice(4, 8)}`;
   };
 
+  const maskPrivateHost = (fullHost: string, suffix: string): string => {
+    return mode === 'static'
+      ? `redacted-host.${suffix}`
+      : `redacted-host-${keyedFnv64Hex(salt, 'host', fullHost).slice(0, 6)}.${suffix}`;
+  };
+
   const record = (
     category: LeakCategory,
     entryIndex: number,
@@ -244,48 +239,104 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     findings.push({ category, entryIndex, location, url, detector, preview });
   };
 
+  const scrubUrlHostOpsec = (parsed: URL, entryIndex: number, location: string, entryUrl: string): boolean => {
+    if (!scrubOpsec) return false;
+    const host = parsed.hostname;
+    if (PRIVATE_IPV4_EXACT_RE.test(host)) {
+      if (host !== '0.0.0.0' && !host.startsWith('10.255.')) {
+        record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv4', host);
+        parsed.hostname = maskPrivateIpv4(host);
+        return true;
+      }
+      return false;
+    }
+    if (host.startsWith('[') && host.endsWith(']')) {
+      const inner = host.slice(1, -1);
+      if (PRIVATE_IPV6_ULA_EXACT_RE.test(inner)) {
+        if (inner.toLowerCase() !== 'fd00::' && !inner.toLowerCase().startsWith('fdff::')) {
+          record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv6-ula', inner);
+          parsed.hostname = `[${maskPrivateIpv6(inner)}]`;
+          return true;
+        }
+      }
+      return false;
+    }
+    const hm = PRIVATE_HOST_EXACT_RE.exec(host);
+    if (hm) {
+      const hostLabel = hm[1]!;
+      const suffix = hm[2]!.toLowerCase();
+      if (!hostLabel.toLowerCase().startsWith('redacted-host')) {
+        record('opsec-private-ip', entryIndex, location, entryUrl, `private-hostname:${suffix}`, host);
+        parsed.hostname = maskPrivateHost(host.toLowerCase(), suffix);
+        return true;
+      }
+    }
+    return false;
+  };
+
   const MAX_RECURSION_DEPTH = 4;
+
+  const tryParseAndScrubSingleJson = (
+    jsonStr: string,
+    entryIndex: number,
+    location: string,
+    entryUrl: string,
+    depth: number,
+  ): string | null => {
+    const t = jsonStr.trim();
+    if (!((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']')))) {
+      return null;
+    }
+    try {
+      const parsed: unknown = JSON.parse(jsonStr);
+      const mutated = scrubJsonNode(
+        parsed,
+        sensitiveParams,
+        maskValue,
+        (strVal, subPath) => scrubText(strVal, entryIndex, `${location}${subPath}`, entryUrl, depth + 1),
+        (key, rawVal) => {
+          record('body-secret-field', entryIndex, `${location}.${key}`, entryUrl, `json-key:${key}`, rawVal);
+        },
+      );
+      return JSON.stringify(mutated);
+    } catch {
+      return null;
+    }
+  };
 
   const scrubText = (text: string, entryIndex: number, location: string, entryUrl: string, depth = 0): string => {
     if (!text || isAlreadyRedacted(text) || depth > MAX_RECURSION_DEPTH) return text;
     let current = text;
 
-    // 1. If percent-encoded payload contains encoded separators/tokens, decode -> scrub -> re-encode if changed
-    if (depth < MAX_RECURSION_DEPTH && /%[0-9A-Fa-f]{2}/.test(current) && !current.includes(' ')) {
-      try {
-        const decoded = decodeURIComponent(current);
-        if (decoded !== current) {
-          const scrubbedDecoded = scrubText(decoded, entryIndex, `${location}(decoded)`, entryUrl, depth + 1);
-          if (scrubbedDecoded !== decoded) {
-            return encodeURIComponent(scrubbedDecoded);
-          }
-        }
-      } catch {
-        // Not a single clean URI component; continue with inline scrubbing
-      }
-    }
-
-    // 2. If valid JSON object/array, recursively scrub sensitive keys AND nested string values
-    const trimmed = current.trim();
-    if ((trimmed.startsWith('{') && trimmed.endsWith('}')) || (trimmed.startsWith('[') && trimmed.endsWith(']'))) {
-      try {
-        const parsed: unknown = JSON.parse(current);
-        const mutated = scrubJsonNode(
-          parsed,
-          sensitiveParams,
-          maskValue,
-          (strVal, subPath) => scrubText(strVal, entryIndex, `${location}${subPath}`, entryUrl, depth + 1),
-          (key, rawVal) => {
-            record('body-secret-field', entryIndex, `${location}.${key}`, entryUrl, `json-key:${key}`, rawVal);
-          },
+    // 1. Scrub JSON object/array (or multi-line NDJSON objects/arrays)
+    const wholeJson = tryParseAndScrubSingleJson(current, entryIndex, location, entryUrl, depth);
+    if (wholeJson !== null) {
+      current = wholeJson;
+    } else if (current.includes('\n')) {
+      const lines = current.split('\n');
+      let anyJsonLine = false;
+      const scrubbedLines = lines.map((ln, lnIdx) => {
+        const hasCr = ln.endsWith('\r');
+        const body = hasCr ? ln.slice(0, -1) : ln;
+        const scrubbedJsonLine = tryParseAndScrubSingleJson(
+          body,
+          entryIndex,
+          `${location}[line:${lnIdx}]`,
+          entryUrl,
+          depth,
         );
-        current = JSON.stringify(mutated);
-      } catch {
-        // Fall through to inline pattern scrubbing
+        if (scrubbedJsonLine !== null) {
+          anyJsonLine = true;
+          return hasCr ? `${scrubbedJsonLine}\r` : scrubbedJsonLine;
+        }
+        return ln;
+      });
+      if (anyJsonLine) {
+        current = scrubbedLines.join('\n');
       }
     }
 
-    // 3. Scrub embedded URLs carrying query secrets or URL credentials
+    // 2. Scrub embedded URLs cleanly via URL AST (preserving valid URL syntax!)
     EMBEDDED_URL_RE.lastIndex = 0;
     current = current.replace(EMBEDDED_URL_RE, (embeddedUrl) =>
       scrubRequestUrl(
@@ -293,11 +344,32 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
         sensitiveParams,
         maskValue,
         (v, loc) => scrubText(v, entryIndex, `${location}.${loc}`, entryUrl, depth + 1),
+        (parsed) => scrubUrlHostOpsec(parsed, entryIndex, `${location}.host`, entryUrl),
         (param, rawVal) => {
           record('query-secret', entryIndex, `${location}?${param}`, entryUrl, `embedded-url:${param}`, rawVal);
         },
       ),
     );
+
+    // 3. Token-scoped percent-encoded span decoding (skips URLs and already-redacted sentinels)
+    if (depth < MAX_RECURSION_DEPTH && /%[0-9A-Fa-f]{2}/.test(current)) {
+      PERCENT_SPAN_RE.lastIndex = 0;
+      current = current.replace(PERCENT_SPAN_RE, (span) => {
+        if (/^https?:\/\//i.test(span) || span.includes('REDACTED')) return span;
+        try {
+          const decoded = decodeURIComponent(span);
+          if (decoded !== span) {
+            const scrubbedDecoded = scrubText(decoded, entryIndex, `${location}(decoded)`, entryUrl, depth + 1);
+            if (scrubbedDecoded !== decoded) {
+              return encodeURIComponent(scrubbedDecoded);
+            }
+          }
+        } catch {
+          // keep original malformed percent sequence
+        }
+        return span;
+      });
+    }
 
     // 4. Inline credential detectors
     for (const det of INLINE_DETECTORS) {
@@ -343,9 +415,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       current = current.replace(PRIVATE_HOST_RE, (full, hostLabel: string, suffix: string) => {
         if (hostLabel.toLowerCase().startsWith('redacted-host')) return full;
         record('opsec-private-ip', entryIndex, location, entryUrl, `private-hostname:${suffix}`, full);
-        return mode === 'static'
-          ? `redacted-host.${suffix}`
-          : `redacted-host-${keyedFnv64Hex(salt, 'host', full).slice(0, 6)}.${suffix}`;
+        return maskPrivateHost(full.toLowerCase(), suffix.toLowerCase());
       });
     }
 
@@ -366,14 +436,12 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
 
     // 1. Scrub serverIPAddress if private IPv4 or IPv6 ULA
     if (scrubOpsec && entry.serverIPAddress) {
-      PRIVATE_IPV4_RE.lastIndex = 0;
-      PRIVATE_IPV6_ULA_RE.lastIndex = 0;
-      if (PRIVATE_IPV4_RE.test(entry.serverIPAddress)) {
+      if (PRIVATE_IPV4_EXACT_RE.test(entry.serverIPAddress)) {
         if (entry.serverIPAddress !== '0.0.0.0' && !entry.serverIPAddress.startsWith('10.255.')) {
           record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv4', entry.serverIPAddress);
           entry.serverIPAddress = maskPrivateIpv4(entry.serverIPAddress);
         }
-      } else if (PRIVATE_IPV6_ULA_RE.test(entry.serverIPAddress)) {
+      } else if (PRIVATE_IPV6_ULA_EXACT_RE.test(entry.serverIPAddress)) {
         if (!entry.serverIPAddress.toLowerCase().startsWith('fdff::') && entry.serverIPAddress.toLowerCase() !== 'fd00::') {
           record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv6-ula', entry.serverIPAddress);
           entry.serverIPAddress = maskPrivateIpv6(entry.serverIPAddress);
@@ -381,20 +449,17 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       }
     }
 
-    // 2. Scrub URL credentials + sensitive query params + encoded nested values
+    // 2. Scrub URL credentials + private host/IP + query params + #fragment tokens directly on URL AST
     entry.request.url = scrubRequestUrl(
       entry.request.url,
       sensitiveParams,
       maskValue,
       (v, loc) => scrubText(v, entryIdx, `request.url.${loc}`, originalUrl),
+      (parsed) => scrubUrlHostOpsec(parsed, entryIdx, 'request.url.host', originalUrl),
       (param, rawVal) => {
         record('query-secret', entryIdx, `request.url?${param}`, originalUrl, `url-param:${param}`, rawVal);
       },
     );
-    // Also scrub private hostnames/IPs inside request.url host if scrubOpsec is enabled
-    if (scrubOpsec) {
-      entry.request.url = scrubText(entry.request.url, entryIdx, 'request.url', originalUrl);
-    }
 
     for (const qs of entry.request.queryString) {
       const normKey = normalizeParamKey(qs.name);
@@ -436,16 +501,14 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
         sensitiveParams,
         maskValue,
         (v, loc) => scrubText(v, entryIdx, `response.redirectURL.${loc}`, originalUrl),
+        (parsed) => scrubUrlHostOpsec(parsed, entryIdx, 'response.redirectURL.host', originalUrl),
         (param, rawVal) => {
           record('query-secret', entryIdx, `response.redirectURL?${param}`, originalUrl, `redirect:${param}`, rawVal);
         },
       );
-      if (scrubOpsec) {
-        entry.response.redirectURL = scrubText(entry.response.redirectURL, entryIdx, 'response.redirectURL', originalUrl);
-      }
     }
 
-    // 4. Scrub request postData (params, form-urlencoded, multipart/form-data, base64, and JSON/text)
+    // 4. Scrub request postData
     if (entry.request.postData) {
       const pd = entry.request.postData;
       for (const param of pd.params ?? []) {
@@ -504,7 +567,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       }
     }
 
-    // 5. Scrub response content (plain text/JSON and standard/URL-safe/unpadded base64)
+    // 5. Scrub response content (consistent decoded UTF-8 byte size across base64 branches)
     const content = entry.response.content;
     if (content.text) {
       if (content.encoding?.toLowerCase() === 'base64') {
@@ -522,7 +585,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
           const scrubbed = scrubText(b64.text, entryIdx, 'response.content.text(base64)', originalUrl);
           if (scrubbed !== b64.text) {
             content.text = encodeBase64Utf8(scrubbed, b64.urlSafe, b64.padded);
-            content.size = new TextEncoder().encode(content.text).byteLength;
+            content.size = new TextEncoder().encode(scrubbed).byteLength;
           }
         } else {
           const scrubbed = scrubText(content.text, entryIdx, 'response.content.text', originalUrl);
@@ -534,7 +597,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       }
     }
 
-    // 6. Scrub Chrome/Playwright _webSocketMessages extension frames if present
+    // 6. Scrub _webSocketMessages extension frames if present
     if (Array.isArray(entry._webSocketMessages)) {
       entry._webSocketMessages.forEach((wsMsg, wsIdx) => {
         if (wsMsg && typeof wsMsg.data === 'string' && wsMsg.data.length > 0) {
@@ -644,11 +707,13 @@ function scrubRequestUrl(
   sensitiveParams: Set<string>,
   maskValue: (raw: string, tag: string) => string,
   scrubNonSensitiveVal: (val: string, key: string) => string,
+  scrubHostOpsec: (parsed: URL) => boolean,
   onParamRedacted: (param: string, rawVal: string) => void,
 ): string {
   try {
     const parsed = new URL(rawUrl);
-    let changed = false;
+    let changed = scrubHostOpsec(parsed);
+
     if (parsed.username && parsed.username !== 'REDACTED') {
       onParamRedacted('url-username', decodeURIComponent(parsed.username));
       parsed.username = 'REDACTED';
@@ -660,8 +725,24 @@ function scrubRequestUrl(
       changed = true;
     }
 
+    if (parsed.pathname && parsed.pathname !== '/') {
+      const decodedPath = (() => {
+        try {
+          return decodeURIComponent(parsed.pathname);
+        } catch {
+          return parsed.pathname;
+        }
+      })();
+      const scrubbedPath = scrubNonSensitiveVal(decodedPath, 'pathname');
+      if (scrubbedPath !== decodedPath) {
+        parsed.pathname = scrubbedPath;
+        changed = true;
+      }
+    }
+
     const entries = Array.from(parsed.searchParams.entries());
     if (entries.length > 0) {
+      let queryChanged = false;
       const updated: Array<[string, string]> = [];
       for (const [key, val] of entries) {
         const normKey = normalizeParamKey(key);
@@ -669,25 +750,47 @@ function scrubRequestUrl(
           if (val && !isAlreadyRedacted(val)) {
             onParamRedacted(key, val);
             updated.push([key, maskValue(val, 'query')]);
-            changed = true;
+            queryChanged = true;
           } else {
             updated.push([key, val]);
           }
         } else if (val) {
           const scrubbedVal = scrubNonSensitiveVal(val, key);
-          if (scrubbedVal !== val) changed = true;
+          if (scrubbedVal !== val) queryChanged = true;
           updated.push([key, scrubbedVal]);
         } else {
           updated.push([key, val]);
         }
       }
-      if (changed) {
+      if (queryChanged) {
         for (const k of Array.from(new Set(entries.map(([key]) => key)))) {
           parsed.searchParams.delete(k);
         }
         for (const [k, v] of updated) {
           parsed.searchParams.append(k, v);
         }
+        changed = true;
+      }
+    }
+
+    if (parsed.hash && parsed.hash.length > 1) {
+      const rawHash = parsed.hash.slice(1);
+      let scrubbedHash = rawHash;
+      if (rawHash.includes('=')) {
+        scrubbedHash = scrubFormUrlEncoded(
+          rawHash,
+          sensitiveParams,
+          maskValue,
+          (v, k) => scrubNonSensitiveVal(v, `hash.${k}`),
+          (param, rawVal) => onParamRedacted(`#${param}`, rawVal),
+          'fragment',
+        );
+      } else {
+        scrubbedHash = scrubNonSensitiveVal(rawHash, 'hash');
+      }
+      if (scrubbedHash !== rawHash) {
+        parsed.hash = `#${scrubbedHash}`;
+        changed = true;
       }
     }
 
@@ -703,6 +806,7 @@ function scrubFormUrlEncoded(
   maskValue: (raw: string, tag: string) => string,
   scrubNonSensitiveVal: (val: string, key: string) => string,
   onParamRedacted: (param: string, rawVal: string) => void,
+  maskTag = 'form',
 ): string {
   const params = new URLSearchParams(body);
   const entries = Array.from(params.entries());
@@ -714,7 +818,7 @@ function scrubFormUrlEncoded(
     if (sensitiveParams.has(normKey) || sensitiveParams.has(key.toLowerCase())) {
       if (val && !isAlreadyRedacted(val)) {
         onParamRedacted(key, val);
-        updated.push([key, maskValue(val, 'form')]);
+        updated.push([key, maskValue(val, maskTag)]);
         changed = true;
       } else {
         updated.push([key, val]);
@@ -761,8 +865,8 @@ function scrubMultipartFormData(
     const trailingNl = /\r?\n$/.exec(rest)?.[0] ?? '';
     if (trailingNl) rest = rest.slice(0, -trailingNl.length);
 
-    const nameMatch = /name="([^"]+)"/i.exec(headerBlock);
-    const fieldName = nameMatch?.[1] ?? `part_${idx}`;
+    const nameMatch = /\bname=(?:"([^"]+)"|'([^']+)'|([^;\r\n\s]+))/i.exec(headerBlock);
+    const fieldName = nameMatch?.[1] ?? nameMatch?.[2] ?? nameMatch?.[3] ?? `part_${idx}`;
     const normKey = normalizeParamKey(fieldName);
 
     let newVal = rest;
@@ -852,11 +956,6 @@ function tryDecodeBase64Utf8(b64: string): DecodedBase64 | null {
   }
 }
 
-/**
- * Heuristic base64 decoder for fields that do not explicitly set `encoding: "base64"`
- * (such as base64-encoded JSON/form strings in `request.postData.text` or WebSocket frames).
- * Accepts only clean printable UTF-8 structured/text payloads to avoid corrupting plain words.
- */
 function tryDecodeBase64TextPayload(candidate: string): DecodedBase64 | null {
   const trimmed = candidate.trim();
   if (trimmed.length < 16 || /\s/.test(trimmed)) return null;
@@ -865,7 +964,6 @@ function tryDecodeBase64TextPayload(candidate: string): DecodedBase64 | null {
   }
   const decoded = tryDecodeBase64Utf8(trimmed);
   if (!decoded) return null;
-  // Reject decoded strings containing binary control characters (other than \t, \n, \r)
   for (let i = 0; i < decoded.text.length; i++) {
     const c = decoded.text.charCodeAt(i);
     if ((c < 0x20 && c !== 0x09 && c !== 0x0a && c !== 0x0d) || c === 0x7f) {

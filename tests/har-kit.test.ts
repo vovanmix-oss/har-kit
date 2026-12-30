@@ -290,6 +290,123 @@ describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and O
     expect(decodedBody).toContain('10.999.999.999');
   });
 
+
+  it('preserves valid URL syntax on private hosts with query secrets, scrubs OAuth #fragments, NDJSON lines, double-encoded text tokens, unquoted multipart names, and consistent base64 content.size', () => {
+    const rawB64Json = Buffer.from(JSON.stringify({ accessToken: 'heuristic_b64_secret_val' }), 'utf8').toString('base64');
+    const har: Har = {
+      log: {
+        version: '1.2',
+        creator: { name: 'EdgeSuite', version: '1.0' },
+        entries: [
+          {
+            startedDateTime: '2026-12-30T12:00:00.000Z',
+            time: 5,
+            request: {
+              method: 'POST',
+              url: 'https://mac-studio.local:8080/v1/auth?api_key=super_secret_123&ok=1#access_token=frag_oauth_secret&id_token=frag_id_secret',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [],
+              postData: {
+                mimeType: 'multipart/form-data; boundary=ubound',
+                text: [
+                  '--ubound',
+                  'Content-Disposition: form-data; name=clientSecret',
+                  '',
+                  'unquoted_multipart_secret_value',
+                  '--ubound--',
+                ].join('\r\n'),
+              },
+              headersSize: -1,
+              bodySize: 100,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: {
+                size: 100,
+                mimeType: 'application/x-ndjson',
+                text: '{"accessToken":"ndjson_secret_1"}\n{"clientSecret":"ndjson_secret_2","note":"prefix Bearer%2520abcdefghijklmnopqrstuvwxyz123456"}',
+              },
+              redirectURL: 'https://internal.ts.net/done?code=redir_code_999#access_token=redir_frag_secret',
+              headersSize: -1,
+              bodySize: 100,
+            },
+            cache: {},
+            timings: { send: 1, wait: 3, receive: 1 },
+          },
+          {
+            startedDateTime: '2026-12-30T12:00:01.000Z',
+            time: 4,
+            request: {
+              method: 'GET',
+              url: 'https://192.168.1.10:9000/items?token=ip_query_secret',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: {
+                size: rawB64Json.length,
+                mimeType: 'text/plain',
+                text: rawB64Json,
+              },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: rawB64Json.length,
+            },
+            cache: {},
+            timings: { send: 1, wait: 2, receive: 1 },
+          },
+        ],
+      },
+    };
+
+    const scrubbed = redactHar(har, { salt: 'edge-salt' });
+    // Every scrubbed URL and redirectURL must parse cleanly with new URL() (zero https%3A%2F%2F corruption!)
+    expect(() => new URL(scrubbed.log.entries[0]!.request.url)).not.toThrow();
+    expect(() => new URL(scrubbed.log.entries[0]!.response.redirectURL)).not.toThrow();
+    expect(() => new URL(scrubbed.log.entries[1]!.request.url)).not.toThrow();
+    expect(scanHarLeaks(scrubbed, { salt: 'edge-salt' })).toHaveLength(0);
+
+    const dump = JSON.stringify(scrubbed);
+    for (const secret of [
+      'mac-studio.local',
+      'internal.ts.net',
+      '192.168.1.10',
+      'super_secret_123',
+      'frag_oauth_secret',
+      'frag_id_secret',
+      'redir_code_999',
+      'redir_frag_secret',
+      'unquoted_multipart_secret_value',
+      'ndjson_secret_1',
+      'ndjson_secret_2',
+      'abcdefghijklmnopqrstuvwxyz123456',
+      'ip_query_secret',
+    ]) {
+      expect(dump).not.toContain(secret);
+    }
+
+    // Decoded UTF-8 byte size parity on heuristic base64 body
+    const entry2Content = scrubbed.log.entries[1]!.response.content;
+    const decodedEntry2 = Buffer.from(entry2Content.text!, 'base64').toString('utf8');
+    expect(decodedEntry2).not.toContain('heuristic_b64_secret_val');
+    expect(entry2Content.size).toBe(Buffer.byteLength(decodedEntry2, 'utf8'));
+  });
+
   it('produces accurate summaries and executes CLI via a node_modules/.bin symlink', async () => {
     const summary = summarizeHar(makeFixtureHar());
     expect(summary.totalEntries).toBe(1);
