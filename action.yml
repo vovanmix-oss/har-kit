@@ -44,8 +44,8 @@ runs:
           if [ -n "$HK_OUT" ]; then
             node "$CLI_ENTRY" redact "$HK_FILE" -o "$HK_OUT" --mode "$HK_MODE"
           else
-            node "${{ github.action_path }}/dist/cli.js" redact "$HK_FILE" --in-place --mode "$HK_MODE"
+            node "$CLI_ENTRY" redact "$HK_FILE" --in-place --mode "$HK_MODE"
           fi
         else
-          node "${{ github.action_path }}/dist/cli.js" "$HK_CMD" "$HK_FILE"
+          node "$CLI_ENTRY" "$HK_CMD" "$HK_FILE"
         fi

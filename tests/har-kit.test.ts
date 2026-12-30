@@ -500,4 +500,80 @@ describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and O
       await rm(dir, { recursive: true, force: true });
     }
   });
+
+  it('redacts canonical hex IPv4-mapped IPv6 URLs, avoids Basic authentication false positives, and scrubs relative URL query secrets', () => {
+    const har = {
+      log: {
+        version: '1.2' as const,
+        creator: { name: 'test', version: '1.0' },
+        entries: [
+          {
+            startedDateTime: '2026-12-30T00:00:00.000Z',
+            time: 10,
+            request: {
+              method: 'GET',
+              url: 'http://[::ffff:127.0.0.1]:8080/api',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 401,
+              statusText: 'Unauthorized',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: {
+                size: 56,
+                mimeType: 'application/json',
+                text: JSON.stringify({ error: 'Basic authentication is required for this endpoint' }),
+              },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: 56,
+            },
+            cache: {},
+            timings: { send: 1, wait: 8, receive: 1 },
+          },
+          {
+            startedDateTime: '2026-12-30T00:00:01.000Z',
+            time: 10,
+            request: {
+              method: 'GET',
+              url: '/api/data?api_key=sk-proj-RAWSECRET1234567890',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [{ name: 'api_key', value: 'sk-proj-RAWSECRET1234567890' }],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: { size: 2, mimeType: 'application/json', text: '{}' },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: 2,
+            },
+            cache: {},
+            timings: { send: 1, wait: 8, receive: 1 },
+          },
+        ],
+      },
+    };
+    const res = redactHarWithReport(har);
+    const jsonOut = JSON.stringify(res.har);
+    expect(jsonOut).not.toContain('7f00:1');
+    expect(jsonOut).not.toContain('127.0.0.1');
+    expect(jsonOut).toContain('Basic authentication is required');
+    expect(jsonOut).not.toContain('RAWSECRET1234567890');
+    expect(JSON.stringify(res.findings)).not.toContain('RAWSECRET1234567890');
+  });
 });
