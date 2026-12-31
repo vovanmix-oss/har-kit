@@ -576,4 +576,94 @@ describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and O
     expect(jsonOut).not.toContain('RAWSECRET1234567890');
     expect(JSON.stringify(res.findings)).not.toContain('RAWSECRET1234567890');
   });
+
+  it('redacts HTTP/2 :path query secrets, Web-runtime Basic auth without Node Buffer, anthropic-api-key, legacy sk- keys, 127.0.0.1, and resists 190 KB ReDoS', () => {
+    const basicCreds = btoa('webuser:web_secret_password_99');
+    const legacyOpenAiKey = 'sk-AbCdEfGhIjKlMnOpQrStUvWxYz0123456789AbCdEfGhIjKl';
+    const hostilePayload = [
+      '-----BEGIN PRIVATE KEY-----' + 'A'.repeat(100_000),
+      'Bearer ' + 'B'.repeat(50_000) + '!',
+      'Basic' + '%20'.repeat(20_000) + '!',
+      'fe80:' + '1:'.repeat(5_000) + 'xyz',
+    ].join(' ');
+
+    const har: Har = {
+      log: {
+        version: '1.2',
+        creator: { name: 'H2WebSuite', version: '1.0' },
+        entries: [
+          {
+            startedDateTime: '2026-12-30T15:00:00.000Z',
+            time: 8,
+            serverIPAddress: '127.0.0.1',
+            request: {
+              method: 'POST',
+              url: 'https://api.anthropic.com/v1/messages?token=SECRET_HTTP2_TOKEN_999',
+              httpVersion: 'h2',
+              cookies: [],
+              headers: [
+                { name: ':method', value: 'POST' },
+                { name: ':path', value: '/v1/messages?token=SECRET_HTTP2_TOKEN_999&api_key=SECRET_H2_KEY_888#access_token=H2_FRAG_SECRET' },
+                { name: 'anthropic-api-key', value: 'custom-unprefixed-anthropic-header-secret' },
+                { name: 'openai-api-key', value: 'custom-unprefixed-openai-header-secret' },
+              ],
+              queryString: [{ name: 'token', value: 'SECRET_HTTP2_TOKEN_999' }],
+              postData: {
+                mimeType: 'text/plain',
+                text: hostilePayload,
+              },
+              headersSize: -1,
+              bodySize: hostilePayload.length,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'h2',
+              cookies: [],
+              headers: [],
+              content: {
+                size: 200,
+                mimeType: 'application/json',
+                text: JSON.stringify({
+                  inlineBasic: `Basic ${basicCreds}`,
+                  proseNotice: 'Basic authentication is required',
+                  legacyKey: legacyOpenAiKey,
+                  localLoopback: 'http://127.0.0.1:8787/internal',
+                }),
+              },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: 200,
+            },
+            cache: {},
+            timings: { send: 1, wait: 6, receive: 1 },
+          },
+        ],
+      },
+    };
+
+    const origBuffer = globalThis.Buffer;
+    Object.defineProperty(globalThis, 'Buffer', { value: undefined, configurable: true });
+    let scrubbed: Har;
+    let elapsedMs: number;
+    try {
+      const t0 = Date.now();
+      scrubbed = redactHar(har, { salt: 'web-h2-salt' });
+      elapsedMs = Date.now() - t0;
+    } finally {
+      Object.defineProperty(globalThis, 'Buffer', { value: origBuffer, configurable: true });
+    }
+
+    expect(elapsedMs).toBeLessThan(250);
+    const out = JSON.stringify(scrubbed);
+    expect(out).not.toContain('SECRET_HTTP2_TOKEN_999');
+    expect(out).not.toContain('SECRET_H2_KEY_888');
+    expect(out).not.toContain('H2_FRAG_SECRET');
+    expect(out).not.toContain('custom-unprefixed-anthropic-header-secret');
+    expect(out).not.toContain('custom-unprefixed-openai-header-secret');
+    expect(out).not.toContain(basicCreds);
+    expect(out).not.toContain(legacyOpenAiKey);
+    expect(out).not.toContain('127.0.0.1');
+    expect(out).toContain('Basic authentication is required');
+  });
 });
