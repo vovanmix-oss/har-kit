@@ -32,16 +32,20 @@ runs:
         HK_MODE: ${{ inputs.mode }}
       run: |
         set -euo pipefail
-        if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
-          npm --prefix "${{ github.action_path }}" install --no-audit --no-fund --silent
-          npm --prefix "${{ github.action_path }}" run build --silent
+        CLI_ENTRY="${{ github.action_path }}/action/cli.mjs"
+        if [ ! -f "$CLI_ENTRY" ]; then
+          if [ ! -f "${{ github.action_path }}/dist/cli.js" ]; then
+            npm --prefix "${{ github.action_path }}" ci --no-audit --no-fund --silent
+            npm --prefix "${{ github.action_path }}" run build --silent
+          fi
+          CLI_ENTRY="${{ github.action_path }}/dist/cli.js"
         fi
         if [ "$HK_CMD" = "redact" ]; then
           if [ -n "$HK_OUT" ]; then
-            node "${{ github.action_path }}/dist/cli.js" redact "$HK_FILE" -o "$HK_OUT" --mode "$HK_MODE"
+            node "$CLI_ENTRY" redact "$HK_FILE" -o "$HK_OUT" --mode "$HK_MODE"
           else
-            node "${{ github.action_path }}/dist/cli.js" redact "$HK_FILE" --in-place --mode "$HK_MODE"
+            node "$CLI_ENTRY" redact "$HK_FILE" --in-place --mode "$HK_MODE"
           fi
         else
-          node "${{ github.action_path }}/dist/cli.js" "$HK_CMD" "$HK_FILE"
+          node "$CLI_ENTRY" "$HK_CMD" "$HK_FILE"
         fi

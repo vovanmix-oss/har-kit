@@ -17,23 +17,80 @@ Usage:
   har-kit summary <trace.har>
 `;
 
-export async function runCli(argv: string[]): Promise<number> {
+const COMMAND_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
+  validate: new Set(),
+  audit: new Set(),
+  redact: new Set(['-o', '--output', '--mode']),
+  summary: new Set(),
+};
+
+const COMMAND_BOOL_FLAGS: Record<string, ReadonlySet<string>> = {
+  validate: new Set(),
+  audit: new Set(['--scrub-emails', '--json']),
+  redact: new Set(['--scrub-emails', '--in-place']),
+  summary: new Set(),
+};
+
+function normalizeArgv(raw: readonly string[]): string[] {
+  const out: string[] = [];
+  for (const tok of raw) {
+    if (tok.startsWith('-') && tok !== '--' && tok.includes('=')) {
+      const eq = tok.indexOf('=');
+      out.push(tok.slice(0, eq), tok.slice(eq + 1));
+    } else {
+      out.push(tok);
+    }
+  }
+  return out;
+}
+
+export async function runCli(rawArgv: string[]): Promise<number> {
+  const argv = normalizeArgv(rawArgv);
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(HELP);
     return 0;
   }
 
   const cmd = argv[0];
-  const args = argv.slice(1);
-  const positional = args.filter((a, idx) => {
-    if (a.startsWith('-')) return false;
-    const prev = idx > 0 ? args[idx - 1] : '';
-    return prev !== '-o' && prev !== '--output' && prev !== '--mode';
-  });
-  const target = positional[0];
 
   try {
+    if (!cmd || !(cmd in COMMAND_VALUE_FLAGS)) {
+      throw new Error(`Unknown command "${String(cmd)}". Run with --help for usage.`);
+    }
+
+    const valueFlags = COMMAND_VALUE_FLAGS[cmd]!;
+    const boolFlags = COMMAND_BOOL_FLAGS[cmd]!;
+    const args = argv.slice(1);
+    const positional: string[] = [];
+    const flags = new Map<string, string>();
+    const bools = new Set<string>();
+
+    for (let i = 0; i < args.length; i++) {
+      const tok = args[i]!;
+      if (valueFlags.has(tok)) {
+        if (i + 1 >= args.length) {
+          throw new Error(`Flag ${tok} requires a non-empty value`);
+        }
+        const val = args[++i]!;
+        if (!val || val.startsWith('-')) {
+          throw new Error(`Flag ${tok} requires a non-empty value (received "${val}")`);
+        }
+        flags.set(tok, val);
+      } else if (boolFlags.has(tok)) {
+        bools.add(tok);
+      } else if (tok.startsWith('-')) {
+        throw new Error(`Unknown or unsupported flag "${tok}" for "${cmd}". Run with --help for usage.`);
+      } else {
+        positional.push(tok);
+      }
+    }
+
+    const target = positional[0];
     if (!target) throw new Error(`${cmd} requires an input .har file path`);
+    if (positional.length > 1) {
+      throw new Error(`Unexpected extra positional argument "${positional[1]}"`);
+    }
+
     const raw = await readFile(target, 'utf8');
     const parsed: unknown = JSON.parse(raw);
 
@@ -41,7 +98,7 @@ export async function runCli(argv: string[]): Promise<number> {
       const res = validateHar(parsed);
       if (!res.valid) {
         for (const err of res.errors) {
-          process.stderr.write(`ERROR ${err.instancePath || '/'}: ${err.message}\n`);
+          process.stderr.write(`ERROR ${err.instancePath || '/'}:` + ` ${err.message}\n`);
         }
         return 1;
       }
@@ -57,8 +114,8 @@ export async function runCli(argv: string[]): Promise<number> {
       );
     }
     const har = parsed as Har;
-    const scrubEmails = args.includes('--scrub-emails');
-    const asJson = args.includes('--json');
+    const scrubEmails = bools.has('--scrub-emails');
+    const asJson = bools.has('--json');
 
     if (cmd === 'audit') {
       const leaks = scanHarLeaks(har, { scrubEmails });
@@ -75,12 +132,13 @@ export async function runCli(argv: string[]): Promise<number> {
     }
 
     if (cmd === 'redact') {
-      const outIdx = args.findIndex((a) => a === '-o' || a === '--output');
-      const outPath = outIdx !== -1 ? args[outIdx + 1] : args.includes('--in-place') ? target : undefined;
-      const modeIdx = args.findIndex((a) => a === '--mode');
-      const rawMode = modeIdx !== -1 ? args[modeIdx + 1] : 'pseudonym';
+      if (bools.has('--in-place') && (flags.has('-o') || flags.has('--output'))) {
+        throw new Error('Specify either -o/--output or --in-place, not both');
+      }
+      const outPath = flags.get('-o') ?? flags.get('--output') ?? (bools.has('--in-place') ? target : undefined);
+      const rawMode = flags.get('--mode') ?? 'pseudonym';
       if (rawMode !== 'pseudonym' && rawMode !== 'static') {
-        throw new Error(`Invalid --mode "${String(rawMode)}"; expected pseudonym or static`);
+        throw new Error(`Invalid --mode "${rawMode}"; expected pseudonym or static`);
       }
 
       const { har: clean, findings } = redactHarWithReport(har, { mode: rawMode, scrubEmails });
@@ -95,12 +153,8 @@ export async function runCli(argv: string[]): Promise<number> {
       return 0;
     }
 
-    if (cmd === 'summary') {
-      process.stdout.write(JSON.stringify(summarizeHar(har), null, 2) + '\n');
-      return 0;
-    }
-
-    throw new Error(`Unknown command "${cmd}". Run with --help for usage.`);
+    process.stdout.write(JSON.stringify(summarizeHar(har), null, 2) + '\n');
+    return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`har-kit error: ${msg}\n`);

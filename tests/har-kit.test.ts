@@ -407,6 +407,66 @@ describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and O
     expect(entry2Content.size).toBe(Buffer.byteLength(decodedEntry2, 'utf8'));
   });
 
+  it('never leaks raw secret URLs or secret prefixes in findings/summarizeHar, and scrubs .internal/.lan, fe80::1, [::1], Basic auth, nested base64 JSON, and --mode=static', async () => {
+    const nestedSecretB64 = Buffer.from(JSON.stringify({ access_token: 'nested_b64_secret_token_999' }), 'utf8').toString('base64');
+    const basicCreds = Buffer.from('admin:super_secret_basic_pw', 'utf8').toString('base64');
+    const fx = makeFixtureHar();
+    fx.log.entries[0]!.request.url = 'http://gateway.internal:8080/v1/data?api_key=sk-proj-RAWQUERYSECRET1234567890';
+    fx.log.entries[0]!.request.bodySize = -1;
+    fx.log.entries[0]!.request.postData = {
+      mimeType: 'application/json',
+      text: JSON.stringify({ safeNote: 'unchanged' }),
+    };
+    fx.log.entries[0]!.response.content = {
+      size: 100,
+      mimeType: 'application/json',
+      text: JSON.stringify({
+        lanHost: 'http://nas.lan/admin',
+        linkLocal: 'fe80::1234:abcd',
+        loopbackV6: 'http://[::1]:3000/callback',
+        inlineBasic: `Basic ${basicCreds}`,
+        variables: { nestedB64: nestedSecretB64 },
+      }),
+    };
+
+    const { har: clean, findings } = redactHarWithReport(fx);
+    const findingsDump = JSON.stringify(findings);
+    expect(findingsDump).not.toContain('sk-proj-RAWQUERYSECRET1234567890');
+    expect(findingsDump).not.toContain('sk-p');
+    expect(findingsDump).not.toContain('gateway.internal');
+
+    const summaryDump = JSON.stringify(summarizeHar(fx));
+    expect(summaryDump).not.toContain('sk-proj-RAWQUERYSECRET1234567890');
+    expect(summaryDump).not.toContain('gateway.internal');
+
+    expect(clean.log.entries[0]!.request.bodySize).toBe(-1);
+
+    const cleanDump = JSON.stringify(clean);
+    for (const leaked of ['gateway.internal', 'nas.lan', 'fe80::1234:abcd', '[::1]', basicCreds, 'nested_b64_secret_token_999']) {
+      expect(cleanDump).not.toContain(leaked);
+    }
+    const respBody = JSON.parse(clean.log.entries[0]!.response.content.text!) as { variables: { nestedB64: string } };
+    const decodedNested = Buffer.from(respBody.variables.nestedB64, 'base64').toString('utf8');
+    expect(decodedNested).not.toContain('nested_b64_secret_token_999');
+    expect(decodedNested).toContain('[REDACTED:');
+
+    const { runCli } = await import('../src/cli.js');
+    const { readFile: rf } = await import('node:fs/promises');
+    const dir = await mkdtemp(join(tmpdir(), 'har-kit-flags-'));
+    try {
+      const inHar = join(dir, 'in.har');
+      const outHar = join(dir, 'out.har');
+      await writeFile(inHar, JSON.stringify(makeFixtureHar()), 'utf8');
+      expect(await runCli(['redact', inHar, '--unknown-flag'])).toBe(1);
+      expect(await runCli(['redact', inHar, '--mode=static', `-o=${outHar}`])).toBe(0);
+      const outText = await rf(outHar, 'utf8');
+      expect(outText).toContain('"[REDACTED]"');
+      expect(outText).not.toContain('[REDACTED:query:');
+    } finally {
+      await rm(dir, { recursive: true, force: true });
+    }
+  });
+
   it('produces accurate summaries and executes CLI via a node_modules/.bin symlink', async () => {
     const summary = summarizeHar(makeFixtureHar());
     expect(summary.totalEntries).toBe(1);
@@ -439,5 +499,81 @@ describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and O
     } finally {
       await rm(dir, { recursive: true, force: true });
     }
+  });
+
+  it('redacts canonical hex IPv4-mapped IPv6 URLs, avoids Basic authentication false positives, and scrubs relative URL query secrets', () => {
+    const har = {
+      log: {
+        version: '1.2' as const,
+        creator: { name: 'test', version: '1.0' },
+        entries: [
+          {
+            startedDateTime: '2026-12-30T00:00:00.000Z',
+            time: 10,
+            request: {
+              method: 'GET',
+              url: 'http://[::ffff:127.0.0.1]:8080/api',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 401,
+              statusText: 'Unauthorized',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: {
+                size: 56,
+                mimeType: 'application/json',
+                text: JSON.stringify({ error: 'Basic authentication is required for this endpoint' }),
+              },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: 56,
+            },
+            cache: {},
+            timings: { send: 1, wait: 8, receive: 1 },
+          },
+          {
+            startedDateTime: '2026-12-30T00:00:01.000Z',
+            time: 10,
+            request: {
+              method: 'GET',
+              url: '/api/data?api_key=sk-proj-RAWSECRET1234567890',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [{ name: 'api_key', value: 'sk-proj-RAWSECRET1234567890' }],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: { size: 2, mimeType: 'application/json', text: '{}' },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: 2,
+            },
+            cache: {},
+            timings: { send: 1, wait: 8, receive: 1 },
+          },
+        ],
+      },
+    };
+    const res = redactHarWithReport(har);
+    const jsonOut = JSON.stringify(res.har);
+    expect(jsonOut).not.toContain('7f00:1');
+    expect(jsonOut).not.toContain('127.0.0.1');
+    expect(jsonOut).toContain('Basic authentication is required');
+    expect(jsonOut).not.toContain('RAWSECRET1234567890');
+    expect(JSON.stringify(res.findings)).not.toContain('RAWSECRET1234567890');
   });
 });

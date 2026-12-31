@@ -138,6 +138,11 @@ const INLINE_DETECTORS: InlineDetector[] = [
     category: 'auth-header',
     regex: /\bBearer(?:\s+|\+|%20)([A-Za-z0-9._~+/-]{16,}=*)/gi,
   },
+  {
+    name: 'basic-inline',
+    category: 'auth-header',
+    regex: /\bBasic(?:\s+|\+|%20)([A-Za-z0-9+/_-]{12,}={0,2})/gi,
+  },
 ];
 
 const HOME_PATH_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
@@ -145,10 +150,40 @@ const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
 const PRIVATE_IPV4_BODY = `(?:10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
 const PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, 'g');
 const PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
-const PRIVATE_IPV6_ULA_RE = /\bf[cd][0-9a-f]{2}:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}\b/gi;
-const PRIVATE_IPV6_ULA_EXACT_RE = /^f[cd][0-9a-f]{2}:(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}$/i;
-const PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local)\b/gi;
-const PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local)$/i;
+const PRIVATE_IPV6_ULA_RE = /\[\s*::1\s*\]|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
+const PRIVATE_IPV6_ULA_EXACT_RE = /^(?:::1|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?|::ffff:(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)[0-9.]+)$/i;
+
+function isPrivateOrLoopbackIpv6(rawInner: string): boolean {
+  const lower = rawInner.toLowerCase();
+  if (PRIVATE_IPV6_ULA_EXACT_RE.test(lower)) return true;
+  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(lower);
+  if (hexMapped) {
+    const hi = parseInt(hexMapped[1]!, 16);
+    const lo = parseInt(hexMapped[2]!, 16);
+    const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
+    return ipv4.startsWith('127.') || PRIVATE_IPV4_EXACT_RE.test(ipv4);
+  }
+  return false;
+}
+
+function isLikelyBasicAuthToken(token: string): boolean {
+  const normalized = token.replace(/-/g, '+').replace(/_/g, '/');
+  if (!/^[A-Za-z0-9+/]+=*$/.test(normalized)) return false;
+  const padded = normalized.length % 4 === 0 ? normalized : normalized + '='.repeat(4 - (normalized.length % 4));
+  try {
+    const decoded = Buffer.from(padded, 'base64').toString('utf8');
+    if (!decoded.includes(':')) return false;
+    for (let i = 0; i < decoded.length; i++) {
+      const code = decoded.charCodeAt(i);
+      if (code < 0x20 || code === 0x7f || code === 0xfffd) return false;
+    }
+    return true;
+  } catch {
+    return false;
+  }
+}
+const PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)\b/gi;
+const PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)$/i;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
 const EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
 const PERCENT_SPAN_RE = /[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
@@ -235,7 +270,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     detector: string,
     raw: string,
   ): void => {
-    const preview = raw.length <= 8 ? '***' : `${raw.slice(0, 4)}…(${raw.length} chars)`;
+    const preview = `[REDACTED:${category}:${raw.length}chars]`;
     findings.push({ category, entryIndex, location, url, detector, preview });
   };
 
@@ -252,7 +287,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     }
     if (host.startsWith('[') && host.endsWith(']')) {
       const inner = host.slice(1, -1);
-      if (PRIVATE_IPV6_ULA_EXACT_RE.test(inner)) {
+      if (isPrivateOrLoopbackIpv6(inner)) {
         if (inner.toLowerCase() !== 'fd00::' && !inner.toLowerCase().startsWith('fdff::')) {
           record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv6-ula', inner);
           parsed.hostname = `[${maskPrivateIpv6(inner)}]`;
@@ -336,6 +371,17 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       }
     }
 
+    // 1b. Nested base64-encoded JSON/secret strings inside JSON fields or headers
+    if (wholeJson === null && depth < MAX_RECURSION_DEPTH) {
+      const nestedB64 = tryDecodeBase64TextPayload(current);
+      if (nestedB64 !== null) {
+        const scrubbedDecoded = scrubText(nestedB64.text, entryIndex, `${location}(base64)`, entryUrl, depth + 1);
+        if (scrubbedDecoded !== nestedB64.text) {
+          return encodeBase64Utf8(scrubbedDecoded, nestedB64.urlSafe, nestedB64.padded);
+        }
+      }
+    }
+
     // 2. Scrub embedded URLs cleanly via URL AST (preserving valid URL syntax!)
     EMBEDDED_URL_RE.lastIndex = 0;
     current = current.replace(EMBEDDED_URL_RE, (embeddedUrl) =>
@@ -375,10 +421,13 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     for (const det of INLINE_DETECTORS) {
       det.regex.lastIndex = 0;
       current = current.replace(det.regex, (match, group1?: string) => {
-        if (det.name === 'bearer-inline' && group1) {
+        if ((det.name === 'bearer-inline' || det.name === 'basic-inline') && group1) {
           if (isAlreadyRedacted(group1)) return match;
+          if (det.name === 'basic-inline' && !isLikelyBasicAuthToken(group1)) return match;
+          const scheme = det.name === 'basic-inline' ? 'Basic' : 'Bearer';
+          const tag = det.name === 'basic-inline' ? 'basic' : 'bearer';
           record(det.category, entryIndex, location, entryUrl, det.name, group1);
-          return `Bearer ${maskValue(group1, 'bearer')}`;
+          return `${scheme} ${maskValue(group1, tag)}`;
         }
         if (isAlreadyRedacted(match)) return match;
         record(det.category, entryIndex, location, entryUrl, det.name, match);
@@ -406,9 +455,12 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
 
       PRIVATE_IPV6_ULA_RE.lastIndex = 0;
       current = current.replace(PRIVATE_IPV6_ULA_RE, (ip) => {
-        if (ip.toLowerCase() === 'fd00::' || ip.toLowerCase().startsWith('fdff::')) return ip;
-        record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv6-ula', ip);
-        return maskPrivateIpv6(ip);
+        const bracketed = ip.startsWith('[') && ip.endsWith(']');
+        const rawIp = bracketed ? ip.slice(1, -1).trim() : ip;
+        if (rawIp.toLowerCase() === 'fd00::' || rawIp.toLowerCase().startsWith('fdff::')) return ip;
+        record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv6', rawIp);
+        const masked = maskPrivateIpv6(rawIp);
+        return bracketed ? `[${masked}]` : masked;
       });
 
       PRIVATE_HOST_RE.lastIndex = 0;
@@ -432,7 +484,8 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
   };
 
   cloned.log.entries.forEach((entry, entryIdx) => {
-    const originalUrl = entry.request.url;
+    const entryFindingsStart = findings.length;
+    let originalUrl = entry.request.url;
 
     // 1. Scrub serverIPAddress if private IPv4 or IPv6 ULA
     if (scrubOpsec && entry.serverIPAddress) {
@@ -441,7 +494,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
           record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv4', entry.serverIPAddress);
           entry.serverIPAddress = maskPrivateIpv4(entry.serverIPAddress);
         }
-      } else if (PRIVATE_IPV6_ULA_EXACT_RE.test(entry.serverIPAddress)) {
+      } else if (isPrivateOrLoopbackIpv6(entry.serverIPAddress)) {
         if (!entry.serverIPAddress.toLowerCase().startsWith('fdff::') && entry.serverIPAddress.toLowerCase() !== 'fd00::') {
           record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv6-ula', entry.serverIPAddress);
           entry.serverIPAddress = maskPrivateIpv6(entry.serverIPAddress);
@@ -460,6 +513,10 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
         record('query-secret', entryIdx, `request.url?${param}`, originalUrl, `url-param:${param}`, rawVal);
       },
     );
+    originalUrl = entry.request.url;
+    for (let fi = entryFindingsStart; fi < findings.length; fi++) {
+      findings[fi]!.url = originalUrl;
+    }
 
     for (const qs of entry.request.queryString) {
       const normKey = normalizeParamKey(qs.name);
@@ -530,6 +587,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
         }
       }
       if (pd.text) {
+        const beforePdText = pd.text;
         const mime = pd.mimeType.toLowerCase();
         if (mime.includes('application/x-www-form-urlencoded')) {
           pd.text = scrubFormUrlEncoded(
@@ -563,7 +621,9 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
             pd.text = scrubText(pd.text, entryIdx, 'request.postData.text', originalUrl);
           }
         }
-        entry.request.bodySize = new TextEncoder().encode(pd.text).byteLength;
+        if (pd.text !== beforePdText) {
+          entry.request.bodySize = new TextEncoder().encode(pd.text).byteLength;
+        }
       }
     }
 
@@ -710,8 +770,10 @@ function scrubRequestUrl(
   scrubHostOpsec: (parsed: URL) => boolean,
   onParamRedacted: (param: string, rawVal: string) => void,
 ): string {
+  const RELATIVE_PLACEHOLDER_ORIGIN = 'http://har-kit.invalid';
+  const isRelative = !/^[a-zA-Z][a-zA-Z0-9+.-]*:/.test(rawUrl) && rawUrl.startsWith('/');
   try {
-    const parsed = new URL(rawUrl);
+    const parsed = isRelative ? new URL(rawUrl, RELATIVE_PLACEHOLDER_ORIGIN) : new URL(rawUrl);
     let changed = scrubHostOpsec(parsed);
 
     if (parsed.username && parsed.username !== 'REDACTED') {
@@ -794,7 +856,11 @@ function scrubRequestUrl(
       }
     }
 
-    return changed ? parsed.toString() : rawUrl;
+    if (!changed) return rawUrl;
+    const rendered = parsed.toString();
+    return isRelative && rendered.startsWith(RELATIVE_PLACEHOLDER_ORIGIN)
+      ? rendered.slice(RELATIVE_PLACEHOLDER_ORIGIN.length)
+      : rendered;
   } catch {
     return rawUrl;
   }
