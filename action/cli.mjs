@@ -20,6 +20,9 @@ var DEFAULT_SENSITIVE_HEADERS = /* @__PURE__ */ new Set([
   "apikey",
   "x-goog-api-key",
   "x-anthropic-api-key",
+  "anthropic-api-key",
+  "openai-api-key",
+  "x-openai-api-key",
   "private-token",
   "x-gitlab-token",
   "x-session-id",
@@ -80,7 +83,7 @@ var INLINE_DETECTORS = [
   {
     name: "pem-private-key",
     category: "private-key",
-    regex: /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/g
+    regex: /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g
   },
   {
     name: "jwt",
@@ -95,7 +98,7 @@ var INLINE_DETECTORS = [
   {
     name: "openai-key",
     category: "api-key",
-    regex: /\bsk-(?:proj|svcacct|live|test)-[A-Za-z0-9_-]{16,}\b/g
+    regex: /\bsk-(?:(?:proj|svcacct|live|test)-[A-Za-z0-9_-]{16,}|[A-Za-z0-9]{20}T3BlbkFJ[A-Za-z0-9]{20}|[A-Za-z0-9]{32,64})\b/g
   },
   {
     name: "github-token",
@@ -135,7 +138,7 @@ var INLINE_DETECTORS = [
 ];
 var HOME_PATH_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
 var OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-var PRIVATE_IPV4_BODY = `(?:10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
+var PRIVATE_IPV4_BODY = `(?:127\\.${OCTET}\\.${OCTET}\\.${OCTET}|10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
 var PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, "g");
 var PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
 var PRIVATE_IPV6_ULA_RE = /\[\s*::1\s*\]|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
@@ -153,26 +156,19 @@ function isPrivateOrLoopbackIpv6(rawInner) {
   return false;
 }
 function isLikelyBasicAuthToken(token) {
-  const normalized = token.replace(/-/g, "+").replace(/_/g, "/");
-  if (!/^[A-Za-z0-9+/]+=*$/.test(normalized)) return false;
-  const padded = normalized.length % 4 === 0 ? normalized : normalized + "=".repeat(4 - normalized.length % 4);
-  try {
-    const decoded = Buffer.from(padded, "base64").toString("utf8");
-    if (!decoded.includes(":")) return false;
-    for (let i = 0; i < decoded.length; i++) {
-      const code = decoded.charCodeAt(i);
-      if (code < 32 || code === 127 || code === 65533) return false;
-    }
-    return true;
-  } catch {
-    return false;
+  const decoded = tryDecodeBase64Utf8(token);
+  if (!decoded || !decoded.text.includes(":")) return false;
+  for (let i = 0; i < decoded.text.length; i++) {
+    const code = decoded.text.charCodeAt(i);
+    if (code < 32 || code === 127 || code === 65533) return false;
   }
+  return true;
 }
 var PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)\b/gi;
 var PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)$/i;
 var EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
 var EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
-var PERCENT_SPAN_RE = /[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
+var PERCENT_SPAN_RE = /(?:^|(?<=[\s"'<>]))[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
 var FNV_OFFSET_64 = 0xcbf29ce484222325n;
 var FNV_PRIME_64 = 0x100000001b3n;
 var MASK_64 = 0xffffffffffffffffn;
@@ -358,6 +354,7 @@ function redactHarWithReport(har, options) {
       });
     }
     for (const det of INLINE_DETECTORS) {
+      if (det.name === "pem-private-key" && !current.includes("-----END ")) continue;
       det.regex.lastIndex = 0;
       current = current.replace(det.regex, (match, group1) => {
         if ((det.name === "bearer-inline" || det.name === "basic-inline") && group1) {
@@ -463,7 +460,17 @@ function redactHarWithReport(har, options) {
       originalUrl,
       maskValue,
       scrubText,
-      record
+      record,
+      (rawPath, hdrName) => scrubRequestUrl(
+        rawPath,
+        sensitiveParams,
+        maskValue,
+        (v, loc) => scrubText(v, entryIdx, `request.headers[${hdrName}].${loc}`, originalUrl),
+        (parsed) => scrubUrlHostOpsec(parsed, entryIdx, `request.headers[${hdrName}].host`, originalUrl),
+        (param, rawVal) => {
+          record("query-secret", entryIdx, `request.headers[${hdrName}]?${param}`, originalUrl, `h2-path:${param}`, rawVal);
+        }
+      )
     );
     scrubHeaderArray(
       entry.response.headers,
@@ -601,10 +608,14 @@ function scrubCookieArray(cookies, entryIdx, locPrefix, url, maskValue, record) 
     }
   }
 }
-function scrubHeaderArray(headers, sensitiveHeaders, entryIdx, locPrefix, url, maskValue, scrubText, record) {
+function scrubHeaderArray(headers, sensitiveHeaders, entryIdx, locPrefix, url, maskValue, scrubText, record, scrubPathPseudoHeader) {
   for (const h of headers) {
     const lower = h.name.toLowerCase();
     if (!h.value) continue;
+    if (lower === ":path" && scrubPathPseudoHeader) {
+      h.value = scrubPathPseudoHeader(h.value, h.name);
+      continue;
+    }
     if (lower === "cookie") {
       h.value = h.value.split(";").map((pair) => {
         const eq = pair.indexOf("=");
