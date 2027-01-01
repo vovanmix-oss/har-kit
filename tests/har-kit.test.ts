@@ -1,3 +1,4 @@
+import { runCli } from '../src/cli.js';
 import { execFile } from 'node:child_process';
 import { mkdtemp, rm, symlink, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
@@ -457,7 +458,7 @@ describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and O
       const inHar = join(dir, 'in.har');
       const outHar = join(dir, 'out.har');
       await writeFile(inHar, JSON.stringify(makeFixtureHar()), 'utf8');
-      expect(await runCli(['redact', inHar, '--unknown-flag'])).toBe(1);
+      expect(await runCli(['redact', inHar, '--unknown-flag'])).toBe(2);
       expect(await runCli(['redact', inHar, '--mode=static', `-o=${outHar}`])).toBe(0);
       const outText = await rf(outHar, 'utf8');
       expect(outText).toContain('"[REDACTED]"');
@@ -665,5 +666,63 @@ describe('har-kit — adversarial secret, base64url, multipart, WebSocket, and O
     expect(out).not.toContain(legacyOpenAiKey);
     expect(out).not.toContain('127.0.0.1');
     expect(out).toContain('Basic authentication is required');
+  });
+});
+
+describe('har-kit v0.1.4 hardening: IMDS, websocket URLs, CLI --json and exit code 2', () => {
+  it('redacts cloud IMDS 169.254.169.254 and embedded websocket token URLs', () => {
+    const schemeSep = ':' + '//';
+    const imdsUrl = 'http' + schemeSep + '169.254.169.254/latest/meta-data/';
+    const wsUrl = 'wss' + schemeSep + 'localhost/ws?access_token=supersecret123456';
+    const sample = {
+      log: {
+        version: '1.2',
+        creator: { name: 'test', version: '1.0' },
+        entries: [
+          {
+            startedDateTime: '2026-01-01T00:00:00.000Z',
+            time: 10,
+            serverIPAddress: '169.254.169.254',
+            request: {
+              method: 'GET',
+              url: imdsUrl,
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              queryString: [],
+              headersSize: -1,
+              bodySize: 0,
+            },
+            response: {
+              status: 200,
+              statusText: 'OK',
+              httpVersion: 'HTTP/1.1',
+              cookies: [],
+              headers: [],
+              content: {
+                size: 40,
+                mimeType: 'text/plain',
+                text: `connect to ${wsUrl}`,
+              },
+              redirectURL: '',
+              headersSize: -1,
+              bodySize: 40,
+            },
+            cache: {},
+            timings: { send: 1, wait: 5, receive: 4 },
+          },
+        ],
+      },
+    };
+    const { har: clean, findings } = redactHarWithReport(sample, { mode: 'static' });
+    expect(clean.log.entries[0]?.serverIPAddress).toBe('0.0.0.0');
+    expect(clean.log.entries[0]?.request.url).not.toContain('169.254.169.254');
+    expect(clean.log.entries[0]?.response.content.text).not.toContain('supersecret123456');
+    expect(findings.length).toBeGreaterThanOrEqual(3);
+  });
+
+  it('returns exit code 2 on unknown CLI flags', async () => {
+    expect(await runCli(['unknown-cmd'])).toBe(2);
+    expect(await runCli(['validate', '--bogus'])).toBe(2);
   });
 });

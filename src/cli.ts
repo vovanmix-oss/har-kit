@@ -25,9 +25,9 @@ const COMMAND_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
 };
 
 const COMMAND_BOOL_FLAGS: Record<string, ReadonlySet<string>> = {
-  validate: new Set(),
+  validate: new Set(['--json']),
   audit: new Set(['--scrub-emails', '--json']),
-  redact: new Set(['--scrub-emails', '--in-place']),
+  redact: new Set(['--scrub-emails', '--in-place', '--json']),
   summary: new Set(),
 };
 
@@ -96,14 +96,29 @@ export async function runCli(rawArgv: string[]): Promise<number> {
 
     if (cmd === 'validate') {
       const res = validateHar(parsed);
+      const asJsonVal = bools.has('--json');
       if (!res.valid) {
-        for (const err of res.errors) {
-          process.stderr.write(`ERROR ${err.instancePath || '/'}:` + ` ${err.message}\n`);
+        if (asJsonVal) {
+          process.stdout.write(JSON.stringify({ valid: false, errors: res.errors }, null, 2) + '\n');
+        } else {
+          for (const err of res.errors) {
+            process.stderr.write(`ERROR ${err.instancePath || '/'}:` + ` ${err.message}\n`);
+          }
         }
         return 1;
       }
       const har = parsed as Har;
-      process.stdout.write(`Valid HAR ${har.log.version} (${har.log.entries.length} entries)\n`);
+      if (asJsonVal) {
+        process.stdout.write(
+          JSON.stringify(
+            { valid: true, version: har.log.version, entryCount: har.log.entries.length, errors: [] },
+            null,
+            2,
+          ) + '\n',
+        );
+      } else {
+        process.stdout.write(`Valid HAR ${har.log.version} (${har.log.entries.length} entries)\n`);
+      }
       return 0;
     }
 
@@ -146,7 +161,14 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       if (outPath) {
         await mkdir(dirname(outPath), { recursive: true });
         await writeFile(outPath, serialized, 'utf8');
-        process.stdout.write(`Redacted ${findings.length} sensitive item(s) -> ${outPath}\n`);
+        if (asJson) {
+          process.stdout.write(
+            JSON.stringify({ outputPath: outPath, mode: rawMode, redactedCount: findings.length, findings }, null, 2) +
+              '\n',
+          );
+        } else {
+          process.stdout.write(`Redacted ${findings.length} sensitive item(s) -> ${outPath}\n`);
+        }
       } else {
         process.stdout.write(serialized);
       }
@@ -158,7 +180,7 @@ export async function runCli(rawArgv: string[]): Promise<number> {
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`har-kit error: ${msg}\n`);
-    return 1;
+    return 2;
   }
 }
 

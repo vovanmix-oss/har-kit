@@ -138,7 +138,7 @@ var INLINE_DETECTORS = [
 ];
 var HOME_PATH_RE = /(?:\b[A-Za-z]:\\Users\\|\/Users\/|\/home\/)([A-Za-z0-9._-]{2,32})(?=[\\/"'\s`,;:\])}]|$)/g;
 var OCTET = "(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)";
-var PRIVATE_IPV4_BODY = `(?:127\\.${OCTET}\\.${OCTET}\\.${OCTET}|10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET})`;
+var PRIVATE_IPV4_BODY = `(?:127\\.${OCTET}\\.${OCTET}\\.${OCTET}|10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET}|169\\.254\\.${OCTET}\\.${OCTET})`;
 var PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, "g");
 var PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
 var PRIVATE_IPV6_ULA_RE = /\[\s*::1\s*\]|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
@@ -167,7 +167,7 @@ function isLikelyBasicAuthToken(token) {
 var PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)\b/gi;
 var PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)$/i;
 var EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
-var EMBEDDED_URL_RE = /\bhttps?:\/\/[^\s"'<>]+/gi;
+var EMBEDDED_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
 var PERCENT_SPAN_RE = /(?:^|(?<=[\s"'<>]))[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
 var FNV_OFFSET_64 = 0xcbf29ce484222325n;
 var FNV_PRIME_64 = 0x100000001b3n;
@@ -1228,9 +1228,9 @@ var COMMAND_VALUE_FLAGS = {
   summary: /* @__PURE__ */ new Set()
 };
 var COMMAND_BOOL_FLAGS = {
-  validate: /* @__PURE__ */ new Set(),
+  validate: /* @__PURE__ */ new Set(["--json"]),
   audit: /* @__PURE__ */ new Set(["--scrub-emails", "--json"]),
-  redact: /* @__PURE__ */ new Set(["--scrub-emails", "--in-place"]),
+  redact: /* @__PURE__ */ new Set(["--scrub-emails", "--in-place", "--json"]),
   summary: /* @__PURE__ */ new Set()
 };
 function normalizeArgv(raw) {
@@ -1290,16 +1290,31 @@ async function runCli(rawArgv) {
     const parsed = JSON.parse(raw);
     if (cmd === "validate") {
       const res = validateHar(parsed);
+      const asJsonVal = bools.has("--json");
       if (!res.valid) {
-        for (const err of res.errors) {
-          process.stderr.write(`ERROR ${err.instancePath || "/"}: ${err.message}
+        if (asJsonVal) {
+          process.stdout.write(JSON.stringify({ valid: false, errors: res.errors }, null, 2) + "\n");
+        } else {
+          for (const err of res.errors) {
+            process.stderr.write(`ERROR ${err.instancePath || "/"}: ${err.message}
 `);
+          }
         }
         return 1;
       }
       const har2 = parsed;
-      process.stdout.write(`Valid HAR ${har2.log.version} (${har2.log.entries.length} entries)
+      if (asJsonVal) {
+        process.stdout.write(
+          JSON.stringify(
+            { valid: true, version: har2.log.version, entryCount: har2.log.entries.length, errors: [] },
+            null,
+            2
+          ) + "\n"
+        );
+      } else {
+        process.stdout.write(`Valid HAR ${har2.log.version} (${har2.log.entries.length} entries)
 `);
+      }
       return 0;
     }
     const validCheck = validateHar(parsed);
@@ -1339,8 +1354,14 @@ async function runCli(rawArgv) {
       if (outPath) {
         await mkdir(dirname(outPath), { recursive: true });
         await writeFile(outPath, serialized, "utf8");
-        process.stdout.write(`Redacted ${findings.length} sensitive item(s) -> ${outPath}
+        if (asJson) {
+          process.stdout.write(
+            JSON.stringify({ outputPath: outPath, mode: rawMode, redactedCount: findings.length, findings }, null, 2) + "\n"
+          );
+        } else {
+          process.stdout.write(`Redacted ${findings.length} sensitive item(s) -> ${outPath}
 `);
+        }
       } else {
         process.stdout.write(serialized);
       }
@@ -1352,7 +1373,7 @@ async function runCli(rawArgv) {
     const msg = err instanceof Error ? err.message : String(err);
     process.stderr.write(`har-kit error: ${msg}
 `);
-    return 1;
+    return 2;
   }
 }
 function isDirectCliExecution(metaUrl, argv1) {
