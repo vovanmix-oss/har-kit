@@ -51,10 +51,18 @@ npx har-kit redact artifacts/network.har --in-place
 ```
 
 ```yaml
-- uses: vovanmix-oss/har-kit@v0.1.0
+- uses: vovanmix-oss/har-kit@v1
   with:
     command: redact
     file: test-results/network.har
+```
+
+## Real-World Browser HAR Corpus & Benchmark Proof (`npm run verify:real`)
+
+Reproduce strict W3C HAR 1.2 validation, base64 payload decoding/re-encoding, cookie attribute preservation, and zero-leak verification across a 250-entry Playwright Chromium session in one command:
+
+```bash
+npm run build && npm run verify:real
 ```
 
 ## Ecosystem (`vovanmix-oss`)
