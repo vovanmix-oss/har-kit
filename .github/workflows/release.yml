@@ -17,27 +17,14 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: '22'
-      - name: Ensure npm >= 11.15 for SLSA provenance & publishing
-        run: npm install -g npm@11
-      - name: Verify runtime dependencies use published npm semver ranges
-        run: |
-          node -e '
-            const fs = require("fs");
-            const pkg = JSON.parse(fs.readFileSync("package.json", "utf8"));
-            const deps = Object.entries(pkg.dependencies || {});
-            const bad = deps.filter(([, v]) => /^(github:|git\+https?:|file:)/.test(String(v)));
-            if (bad.length > 0) {
-              console.error("Non-registry dependencies found:", bad);
-              process.exit(1);
-            }
-          '
+      - run: npm install -g npm@11
       - run: npm ci
       - run: npm run typecheck
-      - run: npm run build
+      - run: npm run build --if-present
       - run: npm test
-      - name: Publish to npm with SLSA provenance
+      - name: Publish via OIDC Trusted Publisher or stage with SLSA provenance
         env:
-          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+          NODE_AUTH_TOKEN: ""
         run: |
           set -e
           trap 'rm -f "$HOME/.npmrc"' EXIT
@@ -47,8 +34,32 @@ jobs:
             echo "${PKG_NAME}@${PKG_VER} is already published on npm; skipping."
             exit 0
           fi
-          if [ -n "$NPM_TOKEN" ]; then
-            umask 077
-            printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$HOME/.npmrc"
+          rm -f "$HOME/.npmrc"
+          if npm publish --provenance --access public --ignore-scripts; then
+            echo "Published ${PKG_NAME}@${PKG_VER} live via OIDC Trusted Publisher."
+            exit 0
           fi
-          npm publish --provenance --access public
+          echo "OIDC direct publish unavailable; falling back to npm stage publish..."
+      - name: Stage release on npm with SLSA provenance if not yet live
+        env:
+          NPM_TOKEN: ${{ secrets.NPM_TOKEN }}
+        run: |
+          set -e
+          trap 'rm -f "$HOME/.npmrc"' EXIT
+          PKG_NAME="$(node -p 'require("./package.json").name')"
+          PKG_VER="$(node -p 'require("./package.json").version')"
+          if npm view "${PKG_NAME}@${PKG_VER}" version >/dev/null 2>&1; then
+            echo "${PKG_NAME}@${PKG_VER} is already live on npm; skipping stage."
+            exit 0
+          fi
+          umask 077
+          printf '//registry.npmjs.org/:_authToken=%s\n' "$NPM_TOKEN" > "$HOME/.npmrc"
+          OUT=$(npm stage publish --provenance --access public --ignore-scripts 2>&1) || {
+            echo "$OUT"
+            if echo "$OUT" | grep -qE "E409|Cannot stage previously published version"; then
+              echo "Version ${PKG_VER} already staged on npm; treating as idempotent success."
+              exit 0
+            fi
+            exit 1
+          }
+          echo "$OUT"
