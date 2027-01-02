@@ -12,10 +12,10 @@ export interface HarSummary {
 }
 
 /**
- * Produces a deterministic, secret-scrubbed structural summary of a HAR 1.2 archive for CI logs and PR reports.
+ * Produces a deterministic, secret- and PII-scrubbed structural summary of a HAR 1.2 archive for CI logs and PR reports.
  */
 export function summarizeHar(har: Har, topSlowCount = 5): HarSummary {
-  const safeHar = redactHar(har, { mode: 'static' });
+  const safeHar = redactHar(har, { mode: 'static', scrubOpsec: true, scrubEmails: true });
   const hostsSet = new Set<string>();
   const buckets: HarSummary['statusBuckets'] = { '2xx': 0, '3xx': 0, '4xx': 0, '5xx': 0, other: 0 };
   let totalBytes = 0;
@@ -24,7 +24,7 @@ export function summarizeHar(har: Har, topSlowCount = 5): HarSummary {
     try {
       hostsSet.add(new URL(entry.request.url).host);
     } catch {
-      // non-URL string
+      // relative or non-URL string
     }
     const s = entry.response.status;
     if (s >= 200 && s < 300) buckets['2xx']++;

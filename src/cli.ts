@@ -1,20 +1,22 @@
 #!/usr/bin/env node
+import { randomBytes } from 'node:crypto';
 import { realpathSync } from 'node:fs';
-import { mkdir, readFile, writeFile } from 'node:fs/promises';
-import { dirname, resolve } from 'node:path';
+import { mkdir, readFile, rename, unlink, writeFile } from 'node:fs/promises';
+import { dirname, join, resolve } from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import { summarizeHar } from './analyze.js';
-import { redactHarWithReport, scanHarLeaks } from './redact.js';
+import { HAR_KIT_VERSION, redactHarWithReport, scanHarLeaks } from './redact.js';
 import type { Har } from './types.js';
 import { validateHar } from './validate.js';
 
 const HELP = `har-kit — Zero-dependency HAR 1.2 validator, deterministic secret redactor & analyzer
 
 Usage:
-  har-kit validate <trace.har>
+  har-kit validate <trace.har> [--json]
   har-kit audit <trace.har> [--scrub-emails] [--json]
-  har-kit redact <trace.har> [-o <clean.har> | --in-place] [--mode pseudonym|static] [--scrub-emails]
-  har-kit summary <trace.har>
+  har-kit redact <trace.har> [-o <clean.har> | --in-place] [--mode pseudonym|static] [--scrub-emails] [--json]
+  har-kit summary <trace.har> [--json]
+  har-kit --version
 `;
 
 const COMMAND_VALUE_FLAGS: Record<string, ReadonlySet<string>> = {
@@ -28,7 +30,7 @@ const COMMAND_BOOL_FLAGS: Record<string, ReadonlySet<string>> = {
   validate: new Set(['--json']),
   audit: new Set(['--scrub-emails', '--json']),
   redact: new Set(['--scrub-emails', '--in-place', '--json']),
-  summary: new Set(),
+  summary: new Set(['--json']),
 };
 
 function normalizeArgv(raw: readonly string[]): string[] {
@@ -44,17 +46,40 @@ function normalizeArgv(raw: readonly string[]): string[] {
   return out;
 }
 
+async function writeAtomicUtf8(targetPath: string, content: string): Promise<void> {
+  const resolved = resolve(targetPath);
+  const dir = dirname(resolved);
+  await mkdir(dir, { recursive: true });
+  const tmpPath = join(dir, `.har-kit-${process.pid}-${randomBytes(6).toString('hex')}.tmp`);
+  try {
+    await writeFile(tmpPath, content, 'utf8');
+    await rename(tmpPath, resolved);
+  } catch (err) {
+    try {
+      await unlink(tmpPath);
+    } catch {
+      // ignore cleanup error
+    }
+    throw err;
+  }
+}
+
 export async function runCli(rawArgv: string[]): Promise<number> {
   const argv = normalizeArgv(rawArgv);
+  if (argv.includes('--version') || argv.includes('-v')) {
+    process.stdout.write(`${HAR_KIT_VERSION}\n`);
+    return 0;
+  }
   if (argv.length === 0 || argv.includes('--help') || argv.includes('-h')) {
     process.stdout.write(HELP);
     return 0;
   }
 
+  const wantsJson = argv.includes('--json');
   const cmd = argv[0];
 
   try {
-    if (!cmd || !(cmd in COMMAND_VALUE_FLAGS)) {
+    if (!cmd || !Object.hasOwn(COMMAND_VALUE_FLAGS, cmd)) {
       throw new Error(`Unknown command "${String(cmd)}". Run with --help for usage.`);
     }
 
@@ -102,7 +127,7 @@ export async function runCli(rawArgv: string[]): Promise<number> {
           process.stdout.write(JSON.stringify({ valid: false, errors: res.errors }, null, 2) + '\n');
         } else {
           for (const err of res.errors) {
-            process.stderr.write(`ERROR ${err.instancePath || '/'}:` + ` ${err.message}\n`);
+            process.stderr.write(`ERROR ${err.instancePath || '/'}: ${err.message}\n`);
           }
         }
         return 1;
@@ -151,6 +176,9 @@ export async function runCli(rawArgv: string[]): Promise<number> {
         throw new Error('Specify either -o/--output or --in-place, not both');
       }
       const outPath = flags.get('-o') ?? flags.get('--output') ?? (bools.has('--in-place') ? target : undefined);
+      if (asJson && !outPath) {
+        throw new Error('redact --json requires -o <clean.har> or --in-place so stdout is not mixed with raw HAR JSON');
+      }
       const rawMode = flags.get('--mode') ?? 'pseudonym';
       if (rawMode !== 'pseudonym' && rawMode !== 'static') {
         throw new Error(`Invalid --mode "${rawMode}"; expected pseudonym or static`);
@@ -159,8 +187,7 @@ export async function runCli(rawArgv: string[]): Promise<number> {
       const { har: clean, findings } = redactHarWithReport(har, { mode: rawMode, scrubEmails });
       const serialized = JSON.stringify(clean, null, 2) + '\n';
       if (outPath) {
-        await mkdir(dirname(outPath), { recursive: true });
-        await writeFile(outPath, serialized, 'utf8');
+        await writeAtomicUtf8(outPath, serialized);
         if (asJson) {
           process.stdout.write(
             JSON.stringify({ outputPath: outPath, mode: rawMode, redactedCount: findings.length, findings }, null, 2) +
@@ -179,11 +206,16 @@ export async function runCli(rawArgv: string[]): Promise<number> {
     return 0;
   } catch (err) {
     const msg = err instanceof Error ? err.message : String(err);
-    process.stderr.write(`har-kit error: ${msg}\n`);
+    if (wantsJson) {
+      process.stdout.write(JSON.stringify({ ok: false, valid: false, error: msg, code: 2 }, null, 2) + '\n');
+    } else {
+      process.stderr.write(`har-kit error: ${msg}\n`);
+    }
     return 2;
   }
 }
 
+/* v8 ignore start */
 function isDirectCliExecution(metaUrl: string, argv1: string | undefined): boolean {
   if (!argv1) return false;
   try {
@@ -198,3 +230,4 @@ if (isDirectCliExecution(import.meta.url, process.argv[1])) {
     process.exitCode = code;
   });
 }
+/* v8 ignore stop */

@@ -20,6 +20,14 @@ inputs:
     description: 'Redaction mode: pseudonym or static'
     required: false
     default: 'pseudonym'
+  scrub-emails:
+    description: 'Scrub email addresses inside URLs, headers, and payloads (true or false)'
+    required: false
+    default: 'false'
+  json:
+    description: 'Emit structured JSON report output (true or false)'
+    required: false
+    default: 'false'
 runs:
   using: 'composite'
   steps:
@@ -30,6 +38,8 @@ runs:
         HK_FILE: ${{ inputs.file }}
         HK_OUT: ${{ inputs.output }}
         HK_MODE: ${{ inputs.mode }}
+        HK_EMAILS: ${{ inputs.scrub-emails }}
+        HK_JSON: ${{ inputs.json }}
       run: |
         set -euo pipefail
         CLI_ENTRY="${{ github.action_path }}/action/cli.mjs"
@@ -40,12 +50,19 @@ runs:
           fi
           CLI_ENTRY="${{ github.action_path }}/dist/cli.js"
         fi
+        ARGS=("$HK_CMD" "$HK_FILE")
         if [ "$HK_CMD" = "redact" ]; then
           if [ -n "$HK_OUT" ]; then
-            node "$CLI_ENTRY" redact "$HK_FILE" -o "$HK_OUT" --mode "$HK_MODE"
+            ARGS+=("-o" "$HK_OUT")
           else
-            node "$CLI_ENTRY" redact "$HK_FILE" --in-place --mode "$HK_MODE"
+            ARGS+=("--in-place")
           fi
-        else
-          node "$CLI_ENTRY" "$HK_CMD" "$HK_FILE"
+          ARGS+=("--mode" "$HK_MODE")
         fi
+        if [ "$HK_EMAILS" = "true" ] && { [ "$HK_CMD" = "redact" ] || [ "$HK_CMD" = "audit" ]; }; then
+          ARGS+=("--scrub-emails")
+        fi
+        if [ "$HK_JSON" = "true" ]; then
+          ARGS+=("--json")
+        fi
+        node "$CLI_ENTRY" "${ARGS[@]}"

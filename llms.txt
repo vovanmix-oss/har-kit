@@ -6,14 +6,15 @@ Zero-dependency HAR 1.1/1.2 validator, deterministic secret & OPSEC redactor, an
 - `npm install har-kit`
 
 ## Programmatic API (`har-kit`, `har-kit/har-validator`)
-- `validateHar(input) => HarValidationResult`, `assertValidHar(input)`
+- `validateHar(input) => HarValidationResult`, `assertValidHar(input)` (plus sub-validators `validateLog`, `validateEntry`, `validateRequest`, `validateResponse`, `validateCache`, `validateContent`, `validateCookie`, `validateCreator`, `validateHeader`, `validatePage`, `validatePageTimings`, `validatePostData`, `validateQuery`, `validateTimings`)
 - `redactHar(har, options?) => Har`, `redactHarWithReport(har, options?) => { har, findings }`, `scanHarLeaks(har, options?) => HarLeakFinding[]`
 - `summarizeHar(har, topSlowCount?) => HarSummary`
-- `har-kit/har-validator`: drop-in `HARError`, `har`, `log`, `entry`, `request`, `response`.
+- `har-kit/har-validator`: full drop-in `HARError`, `har`, `log`, `entry`, `request`, `response`, `cache`, `beforeRequest`, `afterRequest`, `content`, `cookie`, `creator`, `browser`, `header`, `page`, `pageTimings`, `postData`, `query`, `queryString`, `timings`.
 
 ## CLI (`har-kit`)
 - `har-kit validate <file.har> [--json]`
 - `har-kit audit <file.har> [--scrub-emails] [--json]`
 - `har-kit redact <file.har> [-o <out.har> | --in-place] [--mode pseudonym|static] [--scrub-emails] [--json]`
-- `har-kit summary <file.har>`
-- Exit codes: `0` clean/valid, `1` validation failure or leaks detected, `2` usage/IO/parse error.
+- `har-kit summary <file.har> [--json]`
+- `har-kit --version`
+- Exit codes: `0` clean/valid, `1` validation failure or leaks detected, `2` usage/IO/parse error (emits structured JSON error on stdout when `--json` is passed).

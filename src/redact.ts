@@ -1,4 +1,7 @@
 import type { Har, HarCookie, HarHeader, HarLeakFinding, LeakCategory, RedactHarOptions } from './types.js';
+import { HarValidationError, isObj, validateHar } from './validate.js';
+
+export const HAR_KIT_VERSION = '0.1.4';
 
 const DEFAULT_SENSITIVE_HEADERS = new Set([
   'authorization',
@@ -31,15 +34,23 @@ const DEFAULT_SENSITIVE_PARAMS_RAW = [
   'api_key',
   'apikey',
   'x_api_key',
+  'api_token',
   'client_secret',
+  'client_token',
   'password',
+  'db_password',
+  'user_password',
   'passwd',
+  'pwd',
   'secret',
   'secret_key',
+  'access_key',
+  'aws_access_key_id',
   'aws_secret_access_key',
   'secret_access_key',
   'token',
   'auth_token',
+  'bearer_token',
   'session_token',
   'session_id',
   'private_key',
@@ -54,6 +65,33 @@ const DEFAULT_SENSITIVE_PARAMS_RAW = [
   'x_goog_signature',
 ];
 
+const SAFE_TOKEN_COUNTER_KEYS = new Set([
+  'max_tokens',
+  'min_tokens',
+  'total_tokens',
+  'input_tokens',
+  'output_tokens',
+  'prompt_tokens',
+  'completion_tokens',
+  'reasoning_tokens',
+  'cached_tokens',
+  'cache_read_input_tokens',
+  'cache_creation_input_tokens',
+  'token_count',
+  'tokens_used',
+  'num_tokens',
+  'page_token',
+  'next_page_token',
+  'prev_page_token',
+  'continuation_token',
+  'sync_token',
+  'cancel_token',
+  'cancellation_token',
+]);
+
+const COMPOUND_SECRET_KEY_RE =
+  /(?:^|_)(?:password|passwd|pwd|secret|secret_key|api_key|apikey|access_key|private_key|client_secret|token|auth_token|access_token|refresh_token|id_token|session_token|private_token|client_token|bearer_token)$/i;
+
 const SAFE_HOME_FIXTURES = new Set([
   'runner',
   'root',
@@ -62,13 +100,15 @@ const SAFE_HOME_FIXTURES = new Set([
   'node',
   'app',
   'user',
-  'alice',
-  'bob',
   'example',
 ]);
 
 const REDACTED_SENTINEL_RE =
   /^(?:(?:Bearer|Basic|Digest|Token|ApiKey)\s+)?\[REDACTED(?::[A-Za-z0-9_-]+:[0-9a-f]{8,16})?\]$/i;
+
+const REDACTED_HOST_LABEL_RE = /^redacted-host(?:-[0-9a-f]{12})?$/i;
+
+const RFC5737_TEST_NETS = ['192.0.2', '198.51.100', '203.0.113'] as const;
 
 function isAlreadyRedacted(val: string): boolean {
   return REDACTED_SENTINEL_RE.test(val.trim());
@@ -84,6 +124,16 @@ export function normalizeParamKey(key: string): string {
 
 const DEFAULT_SENSITIVE_PARAMS = new Set(DEFAULT_SENSITIVE_PARAMS_RAW.map(normalizeParamKey));
 
+function isSensitiveParamKey(rawKey: string, normKey: string, sensitiveParams: Set<string>): boolean {
+  if (sensitiveParams.has(normKey) || sensitiveParams.has(rawKey.toLowerCase())) {
+    return true;
+  }
+  if (SAFE_TOKEN_COUNTER_KEYS.has(normKey) || normKey.endsWith('_tokens') || normKey.endsWith('_token_count')) {
+    return false;
+  }
+  return COMPOUND_SECRET_KEY_RE.test(normKey);
+}
+
 interface InlineDetector {
   name: string;
   category: LeakCategory;
@@ -91,11 +141,6 @@ interface InlineDetector {
 }
 
 const INLINE_DETECTORS: InlineDetector[] = [
-  {
-    name: 'pem-private-key',
-    category: 'private-key',
-    regex: /-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]{0,32}PRIVATE KEY-----/g,
-  },
   {
     name: 'jwt',
     category: 'jwt',
@@ -153,18 +198,28 @@ const OCTET = '(?:25[0-5]|2[0-4]\\d|1\\d\\d|[1-9]?\\d)';
 const PRIVATE_IPV4_BODY = `(?:127\\.${OCTET}\\.${OCTET}\\.${OCTET}|10\\.${OCTET}\\.${OCTET}\\.${OCTET}|192\\.168\\.${OCTET}\\.${OCTET}|172\\.(?:1[6-9]|2\\d|3[01])\\.${OCTET}\\.${OCTET}|100\\.(?:6[4-9]|[7-9]\\d|1[01]\\d|12[0-7])\\.${OCTET}\\.${OCTET}|169\\.254\\.${OCTET}\\.${OCTET})`;
 const PRIVATE_IPV4_RE = new RegExp(`\\b${PRIVATE_IPV4_BODY}\\b`, 'g');
 const PRIVATE_IPV4_EXACT_RE = new RegExp(`^${PRIVATE_IPV4_BODY}$`);
-const PRIVATE_IPV6_ULA_RE = /\[\s*::1\s*\]|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
-const PRIVATE_IPV6_ULA_EXACT_RE = /^(?:::1|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?|::ffff:(?:127\.|10\.|192\.168\.|172\.(?:1[6-9]|2\d|3[01])\.|100\.(?:6[4-9]|[7-9]\d|1[01]\d|12[0-7])\.)[0-9.]+)$/i;
+
+const PRIVATE_IPV6_ULA_RE =
+  /\[\s*(?:::1|::ffff:(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-f]{1,4}:[0-9a-f]{1,4})|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4})(?:%[A-Za-z0-9._-]+)?\s*\]|(?:^|(?<=[^0-9a-f:]))::ffff:(?:[0-9]{1,3}(?:\.[0-9]{1,3}){3}|[0-9a-f]{1,4}:[0-9a-f]{1,4})(?=$|[^0-9a-f:.])|\b(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?\b|(?:^|(?<=[^0-9a-f:]))::1(?=$|[^0-9a-f:])/gi;
+
+const PRIVATE_IPV6_ULA_CORE_EXACT_RE =
+  /^(?:::1|(?:f[cd][0-9a-f]{2}|fe[89ab][0-9a-f]):(?:[0-9a-f]{0,4}:){1,6}[0-9a-f]{1,4}(?:%[A-Za-z0-9._-]+)?)$/i;
 
 function isPrivateOrLoopbackIpv6(rawInner: string): boolean {
-  const lower = rawInner.toLowerCase();
-  if (PRIVATE_IPV6_ULA_EXACT_RE.test(lower)) return true;
-  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(lower);
+  const trimmed = rawInner.trim();
+  const unbracketed = trimmed.startsWith('[') && trimmed.endsWith(']') ? trimmed.slice(1, -1).trim() : trimmed;
+  const noZone = unbracketed.split('%')[0]!.toLowerCase();
+  if (PRIVATE_IPV6_ULA_CORE_EXACT_RE.test(unbracketed.toLowerCase())) return true;
+  const dottedMapped = /^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i.exec(noZone);
+  if (dottedMapped) {
+    return PRIVATE_IPV4_EXACT_RE.test(dottedMapped[1]!);
+  }
+  const hexMapped = /^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i.exec(noZone);
   if (hexMapped) {
     const hi = parseInt(hexMapped[1]!, 16);
     const lo = parseInt(hexMapped[2]!, 16);
     const ipv4 = `${(hi >> 8) & 0xff}.${hi & 0xff}.${(lo >> 8) & 0xff}.${lo & 0xff}`;
-    return ipv4.startsWith('127.') || PRIVATE_IPV4_EXACT_RE.test(ipv4);
+    return PRIVATE_IPV4_EXACT_RE.test(ipv4);
   }
   return false;
 }
@@ -178,8 +233,9 @@ function isLikelyBasicAuthToken(token: string): boolean {
   }
   return true;
 }
-const PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)\b/gi;
-const PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)$/i;
+
+const PRIVATE_HOST_RE = /\b([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)(\.)?(?=$|[^A-Za-z0-9_-])/gi;
+const PRIVATE_HOST_EXACT_RE = /^([a-z0-9](?:[a-z0-9.-]{0,61}[a-z0-9])?)\.(ts\.net|local|internal|lan)(\.)?$/i;
 const EMAIL_RE = /\b[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,12}\b/g;
 const EMBEDDED_URL_RE = /\b(?:https?|wss?):\/\/[^\s"'<>]+/gi;
 const PERCENT_SPAN_RE = /(?:^|(?<=[\s"'<>]))[^\s"'<>]*%[0-9A-Fa-f]{2}[^\s"'<>]*/g;
@@ -196,6 +252,69 @@ function keyedFnv64Hex(salt: string, domain: string, raw: string): string {
     hash = (hash * FNV_PRIME_64) & MASK_64;
   }
   return hash.toString(16).padStart(16, '0').slice(0, 12);
+}
+
+/**
+ * Linear O(N) PEM private key scanner preventing quadratic regex backtracking when
+ * multiple unmatched `-----BEGIN ... PRIVATE KEY-----` headers precede `-----END CERTIFICATE-----`.
+ */
+function scrubPemPrivateKeys(
+  input: string,
+  onMatch: (pemBlock: string) => string,
+): string {
+  if (!input.includes('-----BEGIN ') || !input.includes('PRIVATE KEY-----')) {
+    return input;
+  }
+  const BEGIN_MARKER = '-----BEGIN ';
+  const END_MARKER = '-----END ';
+  const KEY_SUFFIX = 'PRIVATE KEY-----';
+  let cursor = 0;
+  let out = '';
+
+  while (cursor < input.length) {
+    const bIdx = input.indexOf(BEGIN_MARKER, cursor);
+    if (bIdx === -1) {
+      out += input.slice(cursor);
+      break;
+    }
+    const labelStart = bIdx + BEGIN_MARKER.length;
+    const keySuffixIdx = input.indexOf(KEY_SUFFIX, labelStart);
+    if (keySuffixIdx === -1) {
+      out += input.slice(cursor);
+      break;
+    }
+    const beginLabel = input.slice(labelStart, keySuffixIdx);
+    if (beginLabel.length > 32 || !/^[A-Z0-9 ]*$/.test(beginLabel)) {
+      out += input.slice(cursor, labelStart);
+      cursor = labelStart;
+      continue;
+    }
+    const bodyStart = keySuffixIdx + KEY_SUFFIX.length;
+    const expectedEnd = `${END_MARKER}${beginLabel}${KEY_SUFFIX}`;
+    const eIdx = input.indexOf(expectedEnd, bodyStart);
+    if (eIdx === -1) {
+      out += input.slice(cursor, bodyStart);
+      cursor = bodyStart;
+      continue;
+    }
+    // Check if there is a closer valid `-----BEGIN <label>PRIVATE KEY-----` inside `[bodyStart, eIdx)`
+    // so unmatched leading headers don't swallow valid blocks after them.
+    let actualBeginIdx = bIdx;
+    let searchInner = bodyStart;
+    while (searchInner < eIdx) {
+      const nextB = input.indexOf(`${BEGIN_MARKER}${beginLabel}${KEY_SUFFIX}`, searchInner);
+      if (nextB === -1 || nextB >= eIdx) break;
+      actualBeginIdx = nextB;
+      searchInner = nextB + BEGIN_MARKER.length + beginLabel.length + KEY_SUFFIX.length;
+    }
+
+    out += input.slice(cursor, actualBeginIdx);
+    const fullBlock = input.slice(actualBeginIdx, eIdx + expectedEnd.length);
+    out += onMatch(fullBlock);
+    cursor = eIdx + expectedEnd.length;
+  }
+
+  return out;
 }
 
 export interface RedactHarResult {
@@ -215,6 +334,15 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
   const mode = options?.mode ?? 'pseudonym';
   if (mode !== 'pseudonym' && mode !== 'static') {
     throw new RangeError(`Invalid redaction mode "${String(mode)}"; expected "pseudonym" or "static"`);
+  }
+
+  if (!isObj(har) || !isObj(har['log']) || !Array.isArray(har['log']['entries'])) {
+    const check = validateHar(har);
+    throw new HarValidationError(
+      check.errors.length > 0
+        ? check.errors
+        : [{ instancePath: '/log/entries', keyword: 'required', message: 'entries must be an array' }],
+    );
   }
 
   const cloned = structuredClone(har);
@@ -241,21 +369,21 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
   const maskPrivateIpv4 = (ip: string): string => {
     if (mode === 'static') return '0.0.0.0';
     const digest = keyedFnv64Hex(salt, 'ipv4', ip);
-    const oct3 = Number.parseInt(digest.slice(0, 2), 16) % 256;
+    const netIdx = Number.parseInt(digest.slice(0, 2), 16) % RFC5737_TEST_NETS.length;
     const oct4 = (Number.parseInt(digest.slice(2, 4), 16) % 254) + 1;
-    return `10.255.${oct3}.${oct4}`;
+    return `${RFC5737_TEST_NETS[netIdx]!}.${oct4}`;
   };
 
   const maskPrivateIpv6 = (ip: string): string => {
-    if (mode === 'static') return 'fd00::';
-    const digest = keyedFnv64Hex(salt, 'ipv6', ip);
-    return `fdff::${digest.slice(0, 4)}:${digest.slice(4, 8)}`;
+    if (mode === 'static') return '2001:db8::';
+    const digest = keyedFnv64Hex(salt, 'ipv6', ip.toLowerCase());
+    return `2001:db8::${digest.slice(0, 4)}:${digest.slice(4, 8)}`;
   };
 
-  const maskPrivateHost = (fullHost: string, suffix: string): string => {
+  const maskPrivateHost = (fullHostNoDot: string, suffix: string): string => {
     return mode === 'static'
       ? `redacted-host.${suffix}`
-      : `redacted-host-${keyedFnv64Hex(salt, 'host', fullHost).slice(0, 6)}.${suffix}`;
+      : `redacted-host-${keyedFnv64Hex(salt, 'host', fullHostNoDot.toLowerCase())}.${suffix}`;
   };
 
   const record = (
@@ -274,21 +402,16 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     if (!scrubOpsec) return false;
     const host = parsed.hostname;
     if (PRIVATE_IPV4_EXACT_RE.test(host)) {
-      if (host !== '0.0.0.0' && !host.startsWith('10.255.')) {
-        record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv4', host);
-        parsed.hostname = maskPrivateIpv4(host);
-        return true;
-      }
-      return false;
+      record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv4', host);
+      parsed.hostname = maskPrivateIpv4(host);
+      return true;
     }
     if (host.startsWith('[') && host.endsWith(']')) {
       const inner = host.slice(1, -1);
       if (isPrivateOrLoopbackIpv6(inner)) {
-        if (inner.toLowerCase() !== 'fd00::' && !inner.toLowerCase().startsWith('fdff::')) {
-          record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv6-ula', inner);
-          parsed.hostname = `[${maskPrivateIpv6(inner)}]`;
-          return true;
-        }
+        record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv6-ula', inner);
+        parsed.hostname = `[${maskPrivateIpv6(inner)}]`;
+        return true;
       }
       return false;
     }
@@ -296,9 +419,11 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     if (hm) {
       const hostLabel = hm[1]!;
       const suffix = hm[2]!.toLowerCase();
-      if (!hostLabel.toLowerCase().startsWith('redacted-host')) {
+      const trailingDot = hm[3] ?? '';
+      if (!REDACTED_HOST_LABEL_RE.test(hostLabel)) {
+        const cleanHost = trailingDot ? host.slice(0, -1) : host;
         record('opsec-private-ip', entryIndex, location, entryUrl, `private-hostname:${suffix}`, host);
-        parsed.hostname = maskPrivateHost(host.toLowerCase(), suffix);
+        parsed.hostname = `${maskPrivateHost(cleanHost, suffix)}${trailingDot}`;
         return true;
       }
     }
@@ -306,6 +431,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
   };
 
   const MAX_RECURSION_DEPTH = 4;
+  const MAX_NESTED_JSON_STRING_BYTES = 512 * 1024;
 
   const tryParseAndScrubSingleJson = (
     jsonStr: string,
@@ -314,6 +440,9 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     entryUrl: string,
     depth: number,
   ): string | null => {
+    if (depth > 0 && jsonStr.length > MAX_NESTED_JSON_STRING_BYTES) {
+      return null;
+    }
     const t = jsonStr.trim();
     if (!((t.startsWith('{') && t.endsWith('}')) || (t.startsWith('[') && t.endsWith(']')))) {
       return null;
@@ -328,6 +457,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
         (key, rawVal) => {
           record('body-secret-field', entryIndex, `${location}.${key}`, entryUrl, `json-key:${key}`, rawVal);
         },
+        0,
       );
       return JSON.stringify(mutated);
     } catch {
@@ -359,6 +489,21 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
         if (scrubbedJsonLine !== null) {
           anyJsonLine = true;
           return hasCr ? `${scrubbedJsonLine}\r` : scrubbedJsonLine;
+        }
+        const sseMatch = /^(\s*data:\s*)(.+)$/.exec(body);
+        if (sseMatch) {
+          const scrubbedSseJson = tryParseAndScrubSingleJson(
+            sseMatch[2]!,
+            entryIndex,
+            `${location}[sse:${lnIdx}]`,
+            entryUrl,
+            depth,
+          );
+          if (scrubbedSseJson !== null) {
+            anyJsonLine = true;
+            const rebuilt = `${sseMatch[1]!}${scrubbedSseJson}`;
+            return hasCr ? `${rebuilt}\r` : rebuilt;
+          }
         }
         return ln;
       });
@@ -393,11 +538,11 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       ),
     );
 
-    // 3. Token-scoped percent-encoded span decoding (skips URLs and already-redacted sentinels)
+    // 3. Token-scoped percent-encoded span decoding (skips http/https/ws/wss URLs and pure sentinels)
     if (depth < MAX_RECURSION_DEPTH && /%[0-9A-Fa-f]{2}/.test(current)) {
       PERCENT_SPAN_RE.lastIndex = 0;
       current = current.replace(PERCENT_SPAN_RE, (span) => {
-        if (/^https?:\/\//i.test(span) || span.includes('REDACTED')) return span;
+        if (/^(?:https?|wss?):\/\//i.test(span) || isAlreadyRedacted(span)) return span;
         try {
           const decoded = decodeURIComponent(span);
           if (decoded !== span) {
@@ -413,9 +558,15 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       });
     }
 
-    // 4. Inline credential detectors
+    // 4a. Linear O(N) PEM private key detector
+    current = scrubPemPrivateKeys(current, (pemBlock) => {
+      if (isAlreadyRedacted(pemBlock)) return pemBlock;
+      record('private-key', entryIndex, location, entryUrl, 'pem-private-key', pemBlock);
+      return maskValue(pemBlock, 'pem-private-key');
+    });
+
+    // 4b. Remaining inline credential detectors
     for (const det of INLINE_DETECTORS) {
-      if (det.name === 'pem-private-key' && !current.includes('-----END ')) continue;
       det.regex.lastIndex = 0;
       current = current.replace(det.regex, (match, group1?: string) => {
         if ((det.name === 'bearer-inline' || det.name === 'basic-inline') && group1) {
@@ -432,39 +583,41 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       });
     }
 
-    // 5. OPSEC paths, private IPv4/IPv6, and private .local/.ts.net hostnames
+    // 5. OPSEC paths, private IPv6 (including ::ffff: mapped IPv4), private IPv4, and .local/.ts.net/.internal/.lan hostnames
     if (scrubOpsec) {
       HOME_PATH_RE.lastIndex = 0;
       current = current.replace(HOME_PATH_RE, (full, username: string) => {
-        if (SAFE_HOME_FIXTURES.has(username.toLowerCase()) || username.toLowerCase().startsWith('redacted')) {
+        if (SAFE_HOME_FIXTURES.has(username.toLowerCase()) || username.toLowerCase() === 'redacted-user') {
           return full;
         }
         record('opsec-local-path', entryIndex, location, entryUrl, 'home-dir-username', full);
         return full.slice(0, full.length - username.length) + 'redacted-user';
       });
 
-      PRIVATE_IPV4_RE.lastIndex = 0;
-      current = current.replace(PRIVATE_IPV4_RE, (ip) => {
-        if (ip === '0.0.0.0' || ip.startsWith('10.255.')) return ip;
-        record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv4', ip);
-        return maskPrivateIpv4(ip);
-      });
-
+      // Run IPv6 BEFORE IPv4 so `::ffff:169.254.169.254` is redacted atomically as IPv6
       PRIVATE_IPV6_ULA_RE.lastIndex = 0;
       current = current.replace(PRIVATE_IPV6_ULA_RE, (ip) => {
         const bracketed = ip.startsWith('[') && ip.endsWith(']');
         const rawIp = bracketed ? ip.slice(1, -1).trim() : ip;
-        if (rawIp.toLowerCase() === 'fd00::' || rawIp.toLowerCase().startsWith('fdff::')) return ip;
+        if (!isPrivateOrLoopbackIpv6(rawIp)) return ip;
         record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv6', rawIp);
         const masked = maskPrivateIpv6(rawIp);
         return bracketed ? `[${masked}]` : masked;
       });
 
+      PRIVATE_IPV4_RE.lastIndex = 0;
+      current = current.replace(PRIVATE_IPV4_RE, (ip) => {
+        record('opsec-private-ip', entryIndex, location, entryUrl, 'private-ipv4', ip);
+        return maskPrivateIpv4(ip);
+      });
+
       PRIVATE_HOST_RE.lastIndex = 0;
-      current = current.replace(PRIVATE_HOST_RE, (full, hostLabel: string, suffix: string) => {
-        if (hostLabel.toLowerCase().startsWith('redacted-host')) return full;
+      current = current.replace(PRIVATE_HOST_RE, (full, hostLabel: string, suffix: string, trailingDot?: string) => {
+        if (REDACTED_HOST_LABEL_RE.test(hostLabel)) return full;
+        const dot = trailingDot ?? '';
+        const cleanFull = dot ? full.slice(0, -1) : full;
         record('opsec-private-ip', entryIndex, location, entryUrl, `private-hostname:${suffix}`, full);
-        return maskPrivateHost(full.toLowerCase(), suffix.toLowerCase());
+        return `${maskPrivateHost(cleanFull, suffix.toLowerCase())}${dot}`;
       });
     }
 
@@ -484,18 +637,18 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
     const entryFindingsStart = findings.length;
     let originalUrl = entry.request.url;
 
-    // 1. Scrub serverIPAddress if private IPv4 or IPv6 ULA
+    // 1. Scrub serverIPAddress if private IPv4 or IPv6 (including ::ffff: mapped IMDS/private IPv4)
     if (scrubOpsec && entry.serverIPAddress) {
-      if (PRIVATE_IPV4_EXACT_RE.test(entry.serverIPAddress)) {
-        if (entry.serverIPAddress !== '0.0.0.0' && !entry.serverIPAddress.startsWith('10.255.')) {
-          record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv4', entry.serverIPAddress);
-          entry.serverIPAddress = maskPrivateIpv4(entry.serverIPAddress);
-        }
-      } else if (isPrivateOrLoopbackIpv6(entry.serverIPAddress)) {
-        if (!entry.serverIPAddress.toLowerCase().startsWith('fdff::') && entry.serverIPAddress.toLowerCase() !== 'fd00::') {
-          record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv6-ula', entry.serverIPAddress);
-          entry.serverIPAddress = maskPrivateIpv6(entry.serverIPAddress);
-        }
+      const rawServerIp = entry.serverIPAddress.trim();
+      const bracketed = rawServerIp.startsWith('[') && rawServerIp.endsWith(']');
+      const innerServerIp = bracketed ? rawServerIp.slice(1, -1).trim() : rawServerIp;
+      if (PRIVATE_IPV4_EXACT_RE.test(innerServerIp)) {
+        record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv4', entry.serverIPAddress);
+        entry.serverIPAddress = maskPrivateIpv4(innerServerIp);
+      } else if (isPrivateOrLoopbackIpv6(innerServerIp)) {
+        record('opsec-private-ip', entryIdx, 'serverIPAddress', originalUrl, 'private-ipv6-ula', entry.serverIPAddress);
+        const masked = maskPrivateIpv6(innerServerIp);
+        entry.serverIPAddress = bracketed ? `[${masked}]` : masked;
       }
     }
 
@@ -517,7 +670,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
 
     for (const qs of entry.request.queryString) {
       const normKey = normalizeParamKey(qs.name);
-      if ((sensitiveParams.has(normKey) || sensitiveParams.has(qs.name.toLowerCase())) && qs.value && !isAlreadyRedacted(qs.value)) {
+      if (isSensitiveParamKey(qs.name, normKey, sensitiveParams) && qs.value && !isAlreadyRedacted(qs.value)) {
         record('query-secret', entryIdx, `request.queryString[${qs.name}]`, originalUrl, `query:${qs.name}`, qs.value);
         qs.value = maskValue(qs.value, 'query');
       } else if (qs.value) {
@@ -579,7 +732,7 @@ export function redactHarWithReport(har: Har, options?: RedactHarOptions): Redac
       for (const param of pd.params ?? []) {
         if (param.value) {
           const normKey = normalizeParamKey(param.name);
-          if ((sensitiveParams.has(normKey) || sensitiveParams.has(param.name.toLowerCase())) && !isAlreadyRedacted(param.value)) {
+          if (isSensitiveParamKey(param.name, normKey, sensitiveParams) && !isAlreadyRedacted(param.value)) {
             record(
               'body-secret-field',
               entryIdx,
@@ -822,7 +975,7 @@ function scrubRequestUrl(
       const updated: Array<[string, string]> = [];
       for (const [key, val] of entries) {
         const normKey = normalizeParamKey(key);
-        if (sensitiveParams.has(normKey) || sensitiveParams.has(key.toLowerCase())) {
+        if (isSensitiveParamKey(key, normKey, sensitiveParams)) {
           if (val && !isAlreadyRedacted(val)) {
             onParamRedacted(key, val);
             updated.push([key, maskValue(val, 'query')]);
@@ -895,7 +1048,7 @@ function scrubFormUrlEncoded(
 
   for (const [key, val] of entries) {
     const normKey = normalizeParamKey(key);
-    if (sensitiveParams.has(normKey) || sensitiveParams.has(key.toLowerCase())) {
+    if (isSensitiveParamKey(key, normKey, sensitiveParams)) {
       if (val && !isAlreadyRedacted(val)) {
         onParamRedacted(key, val);
         updated.push([key, maskValue(val, maskTag)]);
@@ -950,7 +1103,7 @@ function scrubMultipartFormData(
     const normKey = normalizeParamKey(fieldName);
 
     let newVal = rest;
-    if ((sensitiveParams.has(normKey) || sensitiveParams.has(fieldName.toLowerCase())) && rest && !isAlreadyRedacted(rest)) {
+    if (isSensitiveParamKey(fieldName, normKey, sensitiveParams) && rest && !isAlreadyRedacted(rest)) {
       onFieldRedacted(fieldName, rest);
       newVal = maskValue(rest, 'multipart');
     } else if (rest) {
@@ -962,18 +1115,24 @@ function scrubMultipartFormData(
   return rebuilt.join(delim);
 }
 
+const MAX_JSON_TREE_DEPTH = 64;
+
 function scrubJsonNode(
   node: unknown,
   sensitiveKeys: Set<string>,
   maskValue: (raw: string, tag: string) => string,
   scrubStringVal: (val: string, subPath: string) => string,
   onRedacted: (key: string, rawVal: string) => void,
+  treeDepth: number,
 ): unknown {
+  if (treeDepth > MAX_JSON_TREE_DEPTH) {
+    return node;
+  }
   if (typeof node === 'string') {
     return scrubStringVal(node, '');
   }
   if (Array.isArray(node)) {
-    return node.map((item) => scrubJsonNode(item, sensitiveKeys, maskValue, scrubStringVal, onRedacted));
+    return node.map((item) => scrubJsonNode(item, sensitiveKeys, maskValue, scrubStringVal, onRedacted, treeDepth + 1));
   }
   if (typeof node === 'object' && node !== null) {
     const out: Record<string, unknown> = {};
@@ -981,7 +1140,7 @@ function scrubJsonNode(
       const normalizedKey = normalizeParamKey(k);
       let newVal: unknown;
       if (
-        (sensitiveKeys.has(normalizedKey) || sensitiveKeys.has(k.toLowerCase())) &&
+        isSensitiveParamKey(k, normalizedKey, sensitiveKeys) &&
         typeof v === 'string' &&
         v.length > 0 &&
         !isAlreadyRedacted(v)
@@ -991,7 +1150,7 @@ function scrubJsonNode(
       } else if (typeof v === 'string' && v.length > 0) {
         newVal = scrubStringVal(v, `.${k}`);
       } else {
-        newVal = scrubJsonNode(v, sensitiveKeys, maskValue, scrubStringVal, onRedacted);
+        newVal = scrubJsonNode(v, sensitiveKeys, maskValue, scrubStringVal, onRedacted, treeDepth + 1);
       }
       Object.defineProperty(out, k, {
         value: newVal,
@@ -1024,10 +1183,15 @@ function tryDecodeBase64Utf8(b64: string): DecodedBase64 | null {
     const padLen = (4 - (unpadded.length % 4)) % 4;
     const ready = unpadded + '='.repeat(padLen);
 
-    const bin = atob(ready);
-    const bytes = new Uint8Array(bin.length);
-    for (let i = 0; i < bin.length; i++) {
-      bytes[i] = bin.charCodeAt(i);
+    let bytes: Uint8Array;
+    if (typeof Buffer !== 'undefined') {
+      bytes = new Uint8Array(Buffer.from(ready, 'base64'));
+    } else {
+      const bin = atob(ready);
+      bytes = new Uint8Array(bin.length);
+      for (let i = 0; i < bin.length; i++) {
+        bytes[i] = bin.charCodeAt(i);
+      }
     }
     const decoded = new TextDecoder('utf-8', { fatal: true }).decode(bytes);
     return { text: decoded, urlSafe, padded: padded || padLen === 0 };
@@ -1055,11 +1219,18 @@ function tryDecodeBase64TextPayload(candidate: string): DecodedBase64 | null {
 
 function encodeBase64Utf8(text: string, urlSafe = false, padded = true): string {
   const bytes = new TextEncoder().encode(text);
-  let bin = '';
-  for (let i = 0; i < bytes.length; i++) {
-    bin += String.fromCharCode(bytes[i]!);
+  let out: string;
+  if (typeof Buffer !== 'undefined') {
+    out = Buffer.from(bytes).toString('base64');
+  } else {
+    const CHUNK = 0x8000;
+    const parts: string[] = [];
+    for (let i = 0; i < bytes.length; i += CHUNK) {
+      const slice = bytes.subarray(i, i + CHUNK);
+      parts.push(String.fromCharCode(...slice));
+    }
+    out = btoa(parts.join(''));
   }
-  let out = btoa(bin);
   if (urlSafe) {
     out = out.replace(/\+/g, '-').replace(/\//g, '_');
   }

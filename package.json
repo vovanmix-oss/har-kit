@@ -5,15 +5,20 @@
   "license": "MIT",
   "author": "vovanmix",
   "type": "module",
-  "main": "./dist/index.js",
+  "main": "./dist/index.cjs",
+  "module": "./dist/index.js",
   "types": "./dist/index.d.ts",
   "exports": {
     ".": {
       "types": "./dist/index.d.ts",
+      "import": "./dist/index.js",
+      "require": "./dist/index.cjs",
       "default": "./dist/index.js"
     },
     "./har-validator": {
       "types": "./dist/har-validator.d.ts",
+      "import": "./dist/har-validator.js",
+      "require": "./dist/har-validator.cjs",
       "default": "./dist/har-validator.js"
     }
   },
@@ -33,12 +38,14 @@
   },
   "sideEffects": false,
   "scripts": {
-    "build": "tsc -p tsconfig.build.json",
+    "build": "tsc -p tsconfig.build.json && esbuild src/index.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/index.cjs && esbuild src/har-validator.ts --bundle --platform=node --target=node20 --format=cjs --outfile=dist/har-validator.cjs --footer:js=\"if (module.exports && module.exports.default) { Object.assign(module.exports.default, module.exports); module.exports = module.exports.default; }\" && esbuild src/cli.ts --bundle --platform=node --target=node20 --format=esm --outfile=action/cli.mjs",
     "prepare": "npm run build",
     "typecheck": "tsc --noEmit",
     "test": "vitest run",
+    "test:coverage": "vitest run --coverage",
     "test:watch": "vitest",
-    "verify:real": "node scripts/verify-real-corpus.mjs"
+    "verify:real": "node scripts/verify-real-corpus.mjs",
+    "verify:wild": "node scripts/verify-wild-corpus.mjs"
   },
   "repository": {
     "type": "git",
@@ -62,6 +69,12 @@
   ],
   "devDependencies": {
     "@types/node": "^22.13.10",
+    "@vitest/coverage-v8": "^3.0.8",
+    "ajv": "^8.17.1",
+    "ajv-formats": "^3.0.1",
+    "esbuild": "^0.25.1",
+    "fast-check": "^3.23.2",
+    "har-schema": "^2.0.0",
     "typescript": "^5.8.2",
     "vitest": "^3.0.8"
   }
